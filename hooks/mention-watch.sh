@@ -3,11 +3,20 @@
 # Polls the queue the monitor writes (zero tokens: no network, no
 # secrets of its own) and wakes a worker only for open items that no
 # live lease covers:
-# - Leases live in hook state (no lock file to forget). A wake carries
-#   only unleased items, so a message arriving while a worker is busy
-#   wakes a second worker for just that message; an item still open
-#   after LEASE_SECS (its worker died) is handed out again. Items with a
-#   valid outbox entry are never handed out.
+# - Leases live in one shared file, worker-leases.json (not hook
+#   state): three hook installations (this one plus -1 and -2, one per
+#   worker chat) poll the same queue, so leases must be shared or the
+#   three would triple-hand items. Claim-and-assign runs under flock
+#   on reply.lock, so two hooks never claim the same item; each hook
+#   wakes only its own share, round-robin over idle chats (idle-skip).
+#   A wake carries only items newly claimed in this run, so a
+#   message arriving while a worker is busy wakes a second worker
+#   for just that message; an item already leased to this chat
+#   (its worker is drafting) is never re-woken — the hook stays
+#   silent, as the old single-chat hook did ("a worker already
+#   holds every open item") — and an item still open after
+#   LEASE_SECS (its worker died) is handed out again. Items with
+#   a valid outbox entry are never handed out.
 # - Capabilities: owner DMs (and fires in them), a heartbeat slot, and
 #   an owner's server item holding a command or web watch nonce each
 #   wake alone, and only that wake gets their nonces; every item's
@@ -16,8 +25,8 @@
 #   happy path is one append per item.
 # - Monitor liveness: when the monitor process is gone (the VM was
 #   replaced, say), it starts `watchdog.sh --from-hook` fully detached,
-#   with a backoff in hook state (at once, then after 1, 2 and 5
-#   minutes, then every 10) and never after a token rejection: the
+#   with a backoff in the shared lease file (at once, then after 1, 2
+#   and 5 minutes, then every 10) and never after a token rejection: the
 #   scheduled watchdog run owns that, and everything else.
 # It targets Muse's hook runtime ($HATCH_HOOK_RUNTIME; SETUP.md, step 5).
 # Other runtimes can poll reply_queue.json themselves (PROTOCOL.md).
@@ -32,20 +41,69 @@ PKG_DIR="${MUSE_DISCORD_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 if [ -x "$PKG_DIR/.venv/bin/python3" ] && [ -e "$PKG_DIR/.venv/.muse-ok" ]; then
     PATH="$PKG_DIR/.venv/bin:$PATH"
 fi
+# Which worker chat this installation serves: the hook id's suffix
+# (-1/-2), or 0 for the original installation (no suffix).
+HOOK_INDEX=0
+if [[ ${HATCH_HOOK_ID:-} =~ -([0-9]+)$ ]]; then
+    HOOK_INDEX="${BASH_REMATCH[1]}"
+fi
 # Proof for bin/doctor.py that this hook runs (never fails the hook).
-touch "$PKG_DIR/.seen-mention-watch" 2>/dev/null || true
+touch "$PKG_DIR/.seen-mention-watch-$HOOK_INDEX" 2>/dev/null || true
 QUEUE="$PKG_DIR/reply_queue.json"
 OUTBOX="$PKG_DIR/reply_outbox.json"
 SENDING="$PKG_DIR/reply_outbox.processing.json"
+LEASES="$PKG_DIR/worker-leases.json"
+LEASE_LOCK="$PKG_DIR/reply.lock"
 LEASE_SECS=600
-
-# Hook state (one JSON object): .woken holds the item leases, .restart
-# the monitor-restart backoff ({next, fails}).
-state=$(hook_state_get 2>/dev/null \
-    | jq -c 'if type == "object" then . else {} end' 2>/dev/null) \
-    || state='{}'
-[ -n "$state" ] || state='{}'
+DRY_RUN=0
+[ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ] && DRY_RUN=1
 printf -v now '%(%s)T' -1
+
+# Engine fan-out config (config.yaml, fresh each run): parallel_workers
+# on/off, parallel_channels (canary list, [] = all), parallel_global,
+# parallel_per_channel. Defaults are single-chat behaviour, so a config
+# without these keys (or an unreadable one) changes nothing.
+{
+    read -r PAR_ON
+    read -r PAR_CHANNELS
+    read -r PAR_GLOBAL
+    read -r PAR_PER_CHANNEL
+} < <(python3 - "$PKG_DIR/config.yaml" 2>/dev/null <<'PY' || printf '0\n[]\n3\n3\n'
+import json
+import sys
+
+try:
+    import yaml
+
+    with open(sys.argv[1]) as f:
+        eng = (yaml.safe_load(f) or {}).get("engine") or {}
+    if not isinstance(eng, dict):
+        eng = {}
+    raw = eng.get("parallel_workers", "off")
+    on = raw is True or (isinstance(raw, str) and raw.lower() == "on")
+    chans = eng.get("parallel_channels") or []
+    if not isinstance(chans, list):
+        chans = []
+    chans = [str(c) for c in chans]
+    try:
+        glob = int(eng.get("parallel_global", 3))
+    except (TypeError, ValueError):
+        glob = 3
+    try:
+        per = int(eng.get("parallel_per_channel", 3))
+    except (TypeError, ValueError):
+        per = 3
+    print(1 if on else 0)
+    print(json.dumps(chans, separators=(",", ":")))
+    print(max(1, glob))
+    print(max(1, per))
+except Exception:
+    print(0)
+    print("[]")
+    print(3)
+    print(3)
+PY
+)
 
 # ---- Monitor liveness (zero tokens; see the header) ----
 # Alive when monitor.pid names a live monitor.py (read without touching
@@ -106,26 +164,75 @@ os.execvp("bash", ["bash", os.path.join(d, "watchdog.sh"), "--from-hook"])
 PYEOF
 }
 
+# ---- Shared leases (worker-leases.json, under flock) ----
+# All lease/restart/pointer state lives in this one file, so the three
+# hook installations share it. Take the exclusive flock on reply.lock
+# (the same lock the monitor and outbox-append take around queue/outbox
+# writes); every read-modify-write below happens inside it. The lock
+# hold is file operations only, never a network call or a model turn.
+# silent/wake exit the script (the runtime's emit ends the run), so a
+# silent out of this section releases the lock on process exit.
+exec 9>"$LEASE_LOCK"
+if ! flock -w 20 9; then
+    log "shared lease lock busy" '{}'
+    silent "shared lease lock busy" '{}'
+fi
+
+# Atomic write of $leases to the shared file (inside the lock).
+# Returns 0 on success; on failure the caller logs and goes silent
+# (the restart claim, if any, is preserved by the caller's fallback).
+write_leases() {
+    tmp_leases=$(mktemp "$LEASES.tmp.XXXXXX" 2>/dev/null) || return 1
+    printf '%s' "$leases" > "$tmp_leases" \
+        && mv -f "$tmp_leases" "$LEASES"
+}
+
+# Read the shared file (missing/corrupt -> empty, i.e. today's
+# single-chat behaviour with chats [0]). Migrate pre-fan-out
+# hook-state leases (chat 0's .woken) in: without this, a deploy
+# would re-hand items a worker is already drafting. Idempotent and
+# safe to repeat: entries already in the shared map win, and expired
+# ones are ignored by the due computation below. All three
+# installations' state files are read, so whichever hook runs first
+# after the deploy migrates the leases.
+leases=$(jq -c 'if type == "object" then . else {} end' "$LEASES" \
+    2>/dev/null) || leases='{}'
+[ -n "$leases" ] || leases='{}'
+leases=$(printf '%s' "$leases" | jq -c '
+    . + {chats: (.chats // [0]),
+         pointer: (.pointer // 0),
+         woken: (.woken // {}),
+         last_seen: (.last_seen // {}),
+         restart: (.restart // {"next": 0, "fails": 0})}')
+STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state}"
+old_woken='{}'
+for f in "$STATE_DIR"/muse-discord-mention-watch*.json; do
+    [ -f "$f" ] || continue
+    one=$(jq -c '.woken // {} | with_entries(.value =
+        {chat: 0, at: (.value | if type == "object" then .at // 0
+                       else . // 0 end), woken: true})' "$f" 2>/dev/null) || continue
+    old_woken=$(jq -cn --argjson a "$old_woken" --argjson b "$one" \
+        '$a + $b')
+done
+leases=$(printf '%s' "$leases" | jq -c --argjson old "$old_woken" \
+    '.woken = ($old + .woken)')
+
+# Monitor liveness, with the restart backoff in the shared file.
+restart_json=""
 if [ -f "$PKG_DIR/watchdog.sh" ]; then
-    rs_next=0
-    rs_fails=0
-    if [[ $state == *'"restart"'* ]]; then
-        read -r rs_next rs_fails < <(printf '%s' "$state" \
-            | jq -r '.restart | "\(.next // 0) \(.fails // 0)"' \
-            2>/dev/null) || true
-        [[ $rs_next =~ ^[0-9]+$ ]] || rs_next=0
-        [[ $rs_fails =~ ^[0-9]+$ ]] || rs_fails=0
-    fi
-    restart=""
+    rs_next=$(printf '%s' "$leases" | jq -r '.restart.next // 0')
+    rs_fails=$(printf '%s' "$leases" | jq -r '.restart.fails // 0')
+    [[ $rs_next =~ ^[0-9]+$ ]] || rs_next=0
+    [[ $rs_fails =~ ^[0-9]+$ ]] || rs_fails=0
     if monitor_alive; then
         # Up for a whole backoff window: reset the backoff.
         if [ "$rs_next" -gt 0 ] && [ "$now" -ge "$rs_next" ]; then
-            restart=null
+            restart_json="null"
             log "monitor is running again" '{"attempts":"'"$rs_fails"'"}'
         fi
     elif [ "$now" -ge "$rs_next" ]; then
         if token_rejected; then
-            restart="{\"next\":$((now + 600)),\"fails\":$rs_fails}"
+            restart_json="{\"next\":$((now + 600)),\"fails\":$rs_fails}"
             log "monitor down after a token rejection; leaving it to the scheduled watchdog run" '{}'
         else
             rs_fails=$((rs_fails + 1))
@@ -135,7 +242,7 @@ if [ -f "$PKG_DIR/watchdog.sh" ]; then
                 3) wait_secs=300 ;;
                 *) wait_secs=600 ;;
             esac
-            restart="{\"next\":$((now + wait_secs)),\"fails\":$rs_fails}"
+            restart_json="{\"next\":$((now + wait_secs)),\"fails\":$rs_fails}"
             if start_watchdog; then
                 log "monitor not running; started watchdog.sh" \
                     '{"attempt":"'"$rs_fails"'","retry_after_secs":"'"$wait_secs"'"}'
@@ -145,15 +252,41 @@ if [ -f "$PKG_DIR/watchdog.sh" ]; then
             fi
         fi
     fi
-    if [ -n "$restart" ]; then
-        state=$(printf '%s' "$state" | jq -c --argjson r "$restart" \
+    if [ -n "$restart_json" ]; then
+        leases=$(printf '%s' "$leases" | jq -c --argjson r "$restart_json" \
             'if $r == null then del(.restart) else .restart = $r end')
-        hook_state_set "$state"
     fi
+fi
+
+# Stamp this hook's liveness on every poll run and write the shared
+# file back now, inside the lock — so even a queue-empty poll keeps
+# the signal fresh. The claim-and-assign idle-skip reads it: a chat
+# whose hook has not polled in 600s is dead and gets no new work;
+# missing last_seen = alive, so a fresh registration is never
+# skipped. Without this write the stamp would only land when the
+# hook had items to claim, and a dead chat would look alive forever.
+leases=$(printf '%s' "$leases" | jq -c --argjson idx "$HOOK_INDEX" \
+    --argjson now "$now" '.last_seen[($idx | tostring)] = $now')
+if [ "$DRY_RUN" -eq 0 ] && ! write_leases; then
+    log "shared lease file unwritable" '{}'
+    # The restart claim above would be lost with the write; chat 0
+    # falls back to the old hook-state record so the backoff survives,
+    # other chats simply retry next poll.
+    if [ "$HOOK_INDEX" -eq 0 ] && [ -n "$restart_json" ]; then
+        old_state=$(hook_state_get 2>/dev/null \
+            | jq -c 'if type == "object" then . else {} end' \
+            2>/dev/null) || old_state='{}'
+        printf '%s' "$old_state" | jq -c --argjson r "$restart_json" \
+            'if $r == null then del(.restart) else .restart = $r end' \
+            | hook_state_set
+    fi
+    exec 9>&-
+    silent "shared lease file unwritable" '{}'
 fi
 
 # No queue file yet -> nothing to do
 if [ ! -f "$QUEUE" ]; then
+    exec 9>&-
     silent "no queue file" '{}'
 fi
 
@@ -184,6 +317,18 @@ done
 OWNER_DM='def owner_dm: ((.kind == "dm" or ((.kind == "reminder"
     or .kind == "watch-met") and (.settings.where? // "") == "dm"))
     and (.settings.speaker? // "") == "owner") or .kind == "proactive";'
+# An item this hook already woke: a live lease naming this chat,
+# stamped when the wake went out. Such an item needs no wake, and
+# must not trigger the owner-alone filters below — an owner DM
+# mid-draft would otherwise hold every other item for its whole
+# draft. An entry with no "woken" flag is pre-fix (the old hook
+# woke for every item in `mine` on every poll), so it counts as
+# already woken. Needs $w (the lease map), $lease, $now, $my_index.
+ALREADY_WOKEN='def already_woken: ((($w[.message_id] | if type ==
+    "object" then (.at // 0) else (. // 0) end) + $lease) > $now)
+    and (($w[.message_id] | if type == "object" then (.chat // -1)
+    else -1 end) == $my_index) and (($w[.message_id] | if type ==
+    "object" then (.woken // true) else true end) == true);'
 queue=$(jq -c 'if type == "array" then . else [] end' "$QUEUE" \
     2>/dev/null) || queue='[]'
 [ -n "$queue" ] || queue='[]'
@@ -251,16 +396,23 @@ open=$(printf '%s' "$queue" | jq -c --argjson answered "$answered" \
     || open='[]'
 count=$(printf '%s' "$open" | jq 'length')
 if [ "$count" -eq 0 ]; then
+    exec 9>&-
     silent "queue empty" '{}'
 fi
 
-woken=$(printf '%s' "$state" | jq -c '.woken // {}' 2>/dev/null) \
+woken=$(printf '%s' "$leases" | jq -c '.woken // {}' 2>/dev/null) \
     || woken='{}'
 
-# Due: open items with no live lease.
+# Due: open items with no live lease in the shared map, plus items
+# whose live lease names this hook's own chat (claimed for me by
+# another hook's round, or by a crashed run of mine: pick them up).
 due=$(printf '%s' "$open" | jq -c --argjson w "$woken" --argjson now "$now" \
-    --argjson lease "$LEASE_SECS" \
-    '[.[] | select((($w[.message_id] // 0) + $lease) <= $now)]')
+    --argjson lease "$LEASE_SECS" --argjson my_index "$HOOK_INDEX" \
+    '[.[] | select(
+        ((($w[.message_id] | if type == "object" then (.at // 0)
+            else (. // 0) end) + $lease) <= $now)
+        or (($w[.message_id] | if type == "object" then (.chat // -1)
+            else -1 end) == $my_index))]')
 # An owner DM without its nonce yet (the monitor mints one within
 # seconds) waits, unleased: a run handed it could not answer it.
 nonceless=$(printf '%s' "$due" | jq --argjson nonces "$all_nonces" \
@@ -300,6 +452,7 @@ if [ "$waiting" != "[]" ]; then
 fi
 ndue=$(printf '%s' "$due" | jq 'length')
 if [ "$ndue" -eq 0 ]; then
+    exec 9>&-
     silent "a worker already holds every open item" \
         '{"open":"'"$count"'"}'
 fi
@@ -312,7 +465,14 @@ fi
 # the owners (reminders, watches: they carry text from elsewhere, such as
 # a web page's summary) never share a run either: real DMs first, else
 # one slot alone, else the notices.
-owner_dms=$(printf '%s' "$due" | jq -c "$OWNER_DM"'[.[] | select(owner_dm)]
+# An item this hook already woke never triggers the alone rule: its
+# run is already going (with only that item), so the rest need not
+# wait for its draft.
+owner_dms=$(printf '%s' "$due" | jq -c --argjson w "$woken" \
+    --argjson now "$now" --argjson lease "$LEASE_SECS" \
+    --argjson my_index "$HOOK_INDEX" \
+    "$OWNER_DM$ALREADY_WOKEN"'[.[] | select(owner_dm
+        and (already_woken | not))]
     | if any(.[]; .kind == "dm") then map(select(.kind == "dm"))
       elif any(.[]; .kind == "proactive")
       then map(select(.kind == "proactive"))[:1] else . end')
@@ -331,8 +491,12 @@ fi
 # later.
 ncmd=0
 if [ "$nowner" -eq 0 ]; then
-    owner_cmds=$(printf '%s' "$due" | jq -c '[.[] | select(
-        .owner_command == true or (.settings.speaker? // "") == "owner")][:1]')
+    owner_cmds=$(printf '%s' "$due" | jq -c --argjson w "$woken" \
+        --argjson now "$now" --argjson lease "$LEASE_SECS" \
+        --argjson my_index "$HOOK_INDEX" \
+        "$ALREADY_WOKEN"'[.[] | select(
+        (.owner_command == true or (.settings.speaker? // "") == "owner")
+        and (already_woken | not))][:1]')
     ncmd=$(printf '%s' "$owner_cmds" | jq 'length')
     if [ "$ncmd" -gt 0 ] && [ "$ncmd" -lt "$ndue" ]; then
         log "an owner's item wakes alone; the rest wait for the next run" \
@@ -343,11 +507,93 @@ if [ "$nowner" -eq 0 ]; then
         ndue=$ncmd
     fi
 fi
+expired=$(printf '%s' "$due" | jq --argjson w "$woken" \
+    --argjson now "$now" --argjson lease "$LEASE_SECS" \
+    '[.[] | select($w[.message_id] != null and
+        ((($w[.message_id] | if type == "object" then (.at // 0)
+            else (. // 0) end) + $lease) <= $now))] | length')
+if [ "$expired" -gt 0 ]; then
+    log "re-waking: item lease expired" '{"items":"'"$expired"'"}'
+fi
+
+# Claim-and-assign (bin/claim-assign.py): for each due item, either it
+# is already leased to this chat (pick it up) or it is unleased and
+# gets round-robin over idle chats, stamped for every assigned item
+# including the other chats'. This hook wakes only its newly claimed
+# share (`.new`): an item already leased to this chat stays silent —
+# a worker is drafting it — until its lease expires.
+# The shared file is written back atomically; on a dry run the write
+# is skipped, so testing never consumes a lease.
+claim_input=$(jq -cn --argjson due "$due" --argjson open "$open" \
+    --argjson answered "$answered" --argjson leases "$leases" \
+    --argjson queued "$queue" \
+    --argjson par_channels "$PAR_CHANNELS" \
+    --argjson par_on "$PAR_ON" --argjson par_global "$PAR_GLOBAL" \
+    --argjson par_per_channel "$PAR_PER_CHANNEL" \
+    --argjson now "$now" --argjson lease "$LEASE_SECS" \
+    --argjson my_index "$HOOK_INDEX" \
+    '{due: $due,
+      open_ids: [$open[] | .message_id | strings],
+      open_channels: ([$open[] | {key: (.message_id | tostring),
+        value: (.channel_id | tostring)}] | from_entries),
+      queued_ids: [$queued[]? | objects | .message_id | strings],
+      answered_ids: ([$answered[] | .ids[]? | strings] | unique),
+      leases: $leases,
+      par_on: ($par_on == 1), par_channels: $par_channels,
+      par_global: $par_global, par_per_channel: $par_per_channel,
+      now: $now, lease_secs: $lease, my_index: $my_index}')
+claim_out=$(printf '%s' "$claim_input" \
+    | python3 "$PKG_DIR/bin/claim-assign.py") \
+    || { log "claim-and-assign failed" '{}'; exec 9>&-;
+         silent "claim failed" '{}'; }
+new_leases=$(printf '%s' "$claim_out" | jq -c '.leases')
+mine=$(printf '%s' "$claim_out" | jq -c '.mine')
+new=$(printf '%s' "$claim_out" | jq -c '.new')
+if [ "$DRY_RUN" -eq 0 ]; then
+    leases="$new_leases"
+    if ! write_leases; then
+        log "shared lease file unwritable" '{}'
+        # The restart claim above would be lost with the write; chat 0
+        # falls back to the old hook-state record so the backoff
+        # survives, other chats simply retry next poll.
+        if [ "$HOOK_INDEX" -eq 0 ] && [ -n "$restart_json" ]; then
+            old_state=$(hook_state_get 2>/dev/null \
+                | jq -c 'if type == "object" then . else {} end' \
+                2>/dev/null) || old_state='{}'
+            printf '%s' "$old_state" | jq -c --argjson r "$restart_json" \
+                'if $r == null then del(.restart) else .restart = $r end' \
+                | hook_state_set
+        fi
+        exec 9>&-
+        silent "shared lease file unwritable" '{}'
+    fi
+fi
+exec 9>&-
+
+# This hook's newly claimed share only. Empty when every due item
+# went to the other chats (they pick theirs up on their next poll),
+# or when a worker already holds every open item for this chat:
+# re-waking it would draft a duplicate, so the hook stays silent
+# until the lease expires and the item is handed out again.
+due="$new"
+ndue=$(printf '%s' "$due" | jq 'length')
+if [ "$ndue" -eq 0 ]; then
+    nmine=$(printf '%s' "$mine" | jq 'length')
+    if [ "$nmine" -gt 0 ]; then
+        silent "a worker already holds every open item" \
+            '{"open":"'"$count"'"}'
+    else
+        silent "items assigned to other chats" '{}'
+    fi
+fi
 # A wake of owner DMs only carries each item's owner_dm_nonce (the
 # capability every outbox item for an owner DM must echo; PROTOCOL.md).
 # The monitor keeps the nonces out of the queue file, in a private file
 # only this hook reads, so a worker woken for anything else never sees
 # one.
+nowner=$(printf '%s' "$due" | jq -c "$OWNER_DM"'[.[] | select(owner_dm)] | length')
+ncmd=$(printf '%s' "$due" | jq -c '[.[] | select(
+    .owner_command == true or (.settings.speaker? // "") == "owner")] | length')
 nonces='{}'
 if [ "$nowner" -gt 0 ] && [ "$nowner" -eq "$ndue" ]; then
     nonces=$all_nonces
@@ -358,23 +604,6 @@ cmds='{}'
 if [ "$nowner" -eq "$ndue" ] || [ "$ncmd" -eq "$ndue" ]; then
     cmds=$cmd_nonces
 fi
-expired=$(printf '%s' "$due" | jq --argjson w "$woken" \
-    '[.[] | select($w[.message_id] != null)] | length')
-if [ "$expired" -gt 0 ]; then
-    log "re-waking: item lease expired" '{"items":"'"$expired"'"}'
-fi
-
-# Leases: keep the ones of items still queued (answered ones too, in case
-# their outbox entry is briefly unreadable), stamp the items this wake
-# hands out. The rest of the hook state (.restart) is kept as is.
-# hook_state_set is a no-op on dry runs, so testing never consumes a detection.
-queued=$(jq -c '[.[]? | objects | .message_id | strings]' "$QUEUE" \
-    2>/dev/null) || queued='[]'
-leases=$(jq -cn --argjson ids "$queued" --argjson due "$due" \
-    --argjson w "$woken" --argjson now "$now" --argjson st "$state" '
-    $st + {woken: (($w | with_entries(select(.key as $k | $ids | index($k))))
-        + ($due | map({key: .message_id, value: $now}) | from_entries))}')
-hook_state_set "$leases"
 
 # The persona text (persona in config.yaml, old layout persona.file,
 # relative to the package dir; default persona.md), so the worker need
@@ -398,10 +627,11 @@ print(os.path.join(sys.argv[2], os.path.expanduser(name or "persona.md")))
 PY
 ) || persona_file="$PKG_DIR/persona.md"
 
-# Usage counts (telemetry.py): one line per wake, once a monitor that
-# keeps them (telemetry.json) has run; it counts and removes the file.
+# Usage counts (telemetry.py): one line per wake, carrying this hook's
+# chat index, once a monitor that keeps them (telemetry.json) has run;
+# it counts and removes the file.
 [ -e "$PKG_DIR/telemetry.json" ] \
-    && { echo >> "$PKG_DIR/telemetry.wakes"; } 2>/dev/null || true
+    && { echo "$HOOK_INDEX" >> "$PKG_DIR/telemetry.wakes"; } 2>/dev/null || true
 
 if [ -r "$persona_file" ]; then
     persona_args=(--rawfile persona "$persona_file")
@@ -409,5 +639,5 @@ else
     persona_args=(--argjson persona null)
 fi
 
-payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, items: [.[] | {message_id, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
+payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, items: [.[] | {message_id, seq, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
 wake "muse-discord mentions pending" "$payload"

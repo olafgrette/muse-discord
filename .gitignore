@@ -14,6 +14,7 @@ watchdog-hook.out.*
 
 # Runtime state and queues (created by the monitor)
 state.json
+worker-leases.json
 reply_queue.json
 reply_outbox.json
 reply_outbox.processing.json

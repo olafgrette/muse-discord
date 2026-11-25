@@ -701,6 +701,10 @@ class Proactive:
             else "private"
         self.save()                  # the slot (and its nonce) first,
         self.write_nonces()          # then the hook's nonce file,
+        # Per-channel sequence number (design §2), same mint as
+        # mentions; a slot names no channel, so it mints under its own
+        # key and never orders against a real channel's items.
+        item["seq"] = self.m.next_channel_seq(state, item["channel_id"])
         self.m.queue_edit(add=[item])  # then the queue
         print(f"Heartbeat: {len(targets)} place(s) or people it may reach "
               f"out to; queued slot {sid}.", flush=True)

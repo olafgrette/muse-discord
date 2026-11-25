@@ -39,7 +39,11 @@ import setup_common as C  # noqa: E402
 
 HOOKS = (
     # (stamp, what it is, how often it runs, older than this = problem)
-    ("mention-watch", "wake hook (hooks/mention-watch.sh)", 5, 60),
+    # Three mention-watch installations (Fallback B fan-out): one per
+    # worker chat, each touching its own .seen-mention-watch-<index>.
+    ("mention-watch-0", "wake hook, chat 0 (hooks/mention-watch.sh)", 5, 60),
+    ("mention-watch-1", "wake hook, chat 1 (hooks/mention-watch.sh)", 5, 60),
+    ("mention-watch-2", "wake hook, chat 2 (hooks/mention-watch.sh)", 5, 60),
     ("update-watch", "update hook (hooks/update-watch.sh)", 60, 300),
     ("watchdog-hook", "watchdog hook (hooks/watchdog-hook.sh)", 600, 1800),
     # Optional: only web watches need it (a note, never a problem).

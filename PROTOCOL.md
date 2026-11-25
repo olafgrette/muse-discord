@@ -31,11 +31,17 @@ A wake hands out only open items (queued, with no outbox entry that
 carries the item's nonce) that no earlier wake holds a lease on, so a
 second worker never redoes a busy worker's items. A lease lasts 10
 minutes; an item still open then is handed out again (its worker may
-have died, or its answer was rejected).
+have died, or its answer was rejected). A wake carries only items
+newly claimed in this run: an item already leased to the waking
+hook's chat (its worker is drafting) is never re-woken — the hook
+stays silent, as the old single-chat hook did ("a worker already
+holds every open item") — and an item claimed for this chat by
+another hook's round is woken on the first poll after the claim,
+with its lease refreshed from the wake.
 
 The payload is `{count, persona, items}`: each item is the queue item
 without `guild_id`, `timestamp`, `queued_at` or fields a plugin added,
-plus the nonces below. A run gets an item's nonces only when it holds
+plus its per-channel `seq` and the nonces below. A run gets an item's nonces only when it holds
 that item, and some items are handed out alone, so their power never
 shares a context with anyone else's text. In this order:
 
@@ -48,7 +54,9 @@ shares a context with anyone else's text. In this order:
 2. **An owner's server item** (owner powers: a command, cancelling
    anyone's reminders): alone, one per run, a command with its
    `owner_command_nonce` (Owner commands).
-3. Everyone else's items, batched.
+3. Everyone else's items, one wake per item, distributed round-robin
+   over the worker chats (idle-skip) when fan-out is on; batched into
+   one wake when it is off.
 
 Every run gets each of its items' `reply_nonce` (a slot has none:
 Replies stay with their run). An item whose nonce is not written yet
@@ -88,6 +96,7 @@ an item no longer in the queue is refused. Item fields:
 | field | meaning |
 | --- | --- |
 | `message_id` | Discord id of the triggering message |
+| `seq` | Per-channel sequence number, minted at queue time in arrival order; an item queued before sequence numbers has none |
 | `channel_id` | Channel to reply in |
 | `channel_name` | e.g. `"My Server #general"`, or `"DM with <name>"` |
 | `guild_id` | Server id, or null for DMs |
@@ -126,6 +135,7 @@ anything appended meanwhile. Fields:
 | field | meaning |
 | --- | --- |
 | `item` | The `message_id` of the queue item this answers. Always set it |
+| `seq` | The queue item's `seq`, copied exactly (tracing only; replies send in completion order) |
 | `channel_id` | Required: that queue item's channel, nowhere else |
 | `channel_name`, `author` | For logs only |
 | `text` | The reply, OR `parts` (if both, `parts` wins) |
@@ -192,6 +202,18 @@ may be mid-write), then moved to the rejected file whole.
   answered on its own. Unrelated chatter matches nothing and never
   delays a send. Fires and standalone posts answer nothing, so they
   skip the check.
+- **Ordering** (parallel drafting): several workers may draft at once,
+  and replies send in completion order, each threaded to the message
+  it answers. Every queue item carries a per-channel `seq`, minted at
+  queue time in arrival order and persisted in `state.json`
+  (`channel_seq`), so a restart never resets or duplicates it; seqs
+  are tracing only. (The ordering gate was dropped 2026-11-25 on
+  Olaf's call: a quick answer must not wait behind a slow item, e.g.
+  an image-gen request.) When a reply goes out after an earlier
+  sibling's reply landed while it was queued, the monitor counts
+  `sibling_answered`: the earlier reply may already have answered
+  this item's premise, and the count is the evidence for a future
+  re-draft path.
 - **No duplicates**: every part carries a nonce derived from the reply,
   with Discord's `enforce_nonce`, so a retry after an ambiguous failure
   returns the existing message. Failed sends retry with growing gaps
@@ -1381,6 +1403,10 @@ and backoff); 0 is honoured where it means something.
 | `engine.coalesce_seconds` | `behavior.coalesce_seconds` | 5 | Longest wait to fold a burst into one item (0: none) |
 | `engine.max_reply_chars` | `behavior.max_reply_chars` | 1800 | Ceiling on one reply, 1-2000 (clamped) |
 | `engine.guild_ids` | `bot.guild_ids` | `[]` | Only these servers; empty: every server |
+| `engine.parallel_workers` | new | `off` | Fan-out kill-switch: `off` = one worker chat, `on` = claim-and-assign across worker chats |
+| `engine.parallel_channels` | new | `[]` | Only these channels fan out; empty = all |
+| `engine.parallel_global` | new | 3 | Max concurrent in-flight drafts overall |
+| `engine.parallel_per_channel` | new | 3 | Max concurrent in-flight drafts in one channel |
 
 ### Old settings
 

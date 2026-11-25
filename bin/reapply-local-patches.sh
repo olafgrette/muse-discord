@@ -62,6 +62,53 @@
 #    tests/monitorfixes/test_scratchpads.py.
 #    Apply AFTER context-and-presend-recheck.patch (generated against
 #    that tree).
+#  - fanout-three-chats.patch (2026-11-25, Olaf's #5 Fallback B):
+#    leases move from per-hook state into one shared worker-leases.json
+#    (flock on reply.lock, atomic writes); each mention-watch hook
+#    derives its chat index from $HATCH_HOOK_ID and claims-and-assigns
+#    due items round-robin over idle worker chats (bin/claim-assign.py,
+#    caps 3 global / 3 per channel, #ai-shit canary only); the restart
+#    claim moves into the shared file; doctor.py checks three indexed
+#    hooks with per-index stamps; muse_settings.py gains the four
+#    engine.parallel_* keys. Fixture tests: /tmp/test_claim_assign.py
+#    (28 cases) and /tmp/test_hook_fanout.py (22 cases).
+#    Apply AFTER channel-and-person-scratchpads.patch (generated
+#    against that tree).
+#  - seq-ordering-gate.patch (2026-11-25, Olaf's #5 Phase 2): parallel
+#    drafting is safe because sends stay serial and in trigger order.
+#    Every queue item carries a per-channel `seq`, minted at queue
+#    time and persisted in state.json (`channel_seq`); the monitor
+#    holds a later draft in `process_outbox` while any earlier-seq
+#    item in its channel is unsettled (per-channel gate, never
+#    reorders or drops); a head stuck past `engine.gate_hold_watchdog_secs`
+#    (900) logs HEAD-OF-LINE STALL, counts `gate_stalls` and DMs the
+#    owners once per channel per hour; a bot reply to an earlier
+#    sibling that landed while this item was queued counts
+#    `sibling_answered` (telemetry only). The hook wakes only for
+#    newly claimed items (claim-assign `mine` vs `new`, lease
+#    `woken` flag): an item already leased to its chat stays silent
+#    until the lease expires, restoring the old single-chat
+#    behaviour and the 600s expiry backstop. Owner items never wait
+#    at the gate but still hold later items; fires and slots neither
+#    hold nor block. Tests in tests/monitorfixes/test_parallel_phase2.py.
+#    Apply AFTER fanout-three-chats.patch (generated against that
+#    tree). NOTE: the gate half of this patch was removed again the
+#    same morning by drop-ordering-gate.patch (below); the marker
+#    here is the seq minting, which survived, not the gate.
+#  - drop-ordering-gate.patch (2026-11-25, Olaf's call): the ordering
+#    gate was dropped — a quick answer must not wait behind a slow
+#    item (e.g. an expensive image-gen request); replies are threaded
+#    to their triggers, so completion order is fine, and the pre-send
+#    recheck (not the gate) handles corrections. Removes `gate_head`,
+#    its `process_outbox` call site, the 900s head-of-line watchdog
+#    + owner DM, the `gate_stalls` counter, and the
+#    `gate_hold_watchdog_secs` setting; keeps seq minting (tracing
+#    only), the re-wake fix, the pre-send recheck, and
+#    `sibling_answered`. Tests in
+#    tests/monitorfixes/test_parallel_phase2.py (gate/watchdog/owner
+#    classes removed; the other gate-touched tests reverted).
+#    Apply AFTER seq-ordering-gate.patch (generated against that
+#    tree).
 #
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
@@ -128,6 +175,18 @@ check_patch "context-and-presend-recheck.patch" \
 
 check_patch "channel-and-person-scratchpads.patch" \
   "SCRATCHPAD_TTL_SECS" \
+  "$DIR/monitor.py"
+
+check_patch "fanout-three-chats.patch" \
+  "worker-leases.json" \
+  "$DIR/hooks/mention-watch.sh"
+
+check_patch "seq-ordering-gate.patch" \
+  "def next_channel_seq" \
+  "$DIR/monitor.py"
+
+check_patch "drop-ordering-gate.patch" \
+  "Ordering gate dropped 2026-11-25" \
   "$DIR/monitor.py"
 
 if [ "$CHECK_ONLY" = "1" ]; then

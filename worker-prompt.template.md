@@ -23,16 +23,21 @@ the item itself.
    One item at a time (steps 2 and 3, then the next), most urgent
    first: `dm` and `mention` items before other kinds. Items with the
    same `channel_id` keep the order you were given.
+   You may be drafting in parallel with other runs in the same
+   channel: draft as if yours is the only reply — never hedge, wait,
+   or try to coordinate. Replies go out when ready, each threaded to
+   the message it answers, so don't worry about ordering.
 2. Draft ONE outbox item per queue item:
    `{"item": "<the item's message_id>", "channel_id": "<its
-   channel_id>", "channel_name": "...", "author": "...", "text":
-   "...", "reply_to": "<message_id>", "reactions": ["..."],
-   "attachments": ["<local path>"], "reply_nonce": "<its
+   channel_id>", "seq": <its seq>, "channel_name": "...", "author":
+   "...", "text": "...", "reply_to": "<message_id>", "reactions":
+   ["..."], "attachments": ["<local path>"], "reply_nonce": "<its
    reply_nonce>"}`
-   - `item`, `channel_id` and `reply_nonce` are always the item's own,
-     copied exactly, on every outbox item: replies, `parts`,
-     reactions, `silent` (a `proactive` item has no `reply_nonce`:
-     REACHING OUT ON YOUR OWN). The monitor refuses an outbox item
+   - `item`, `channel_id`, `seq` and `reply_nonce` are always the
+     item's own, copied exactly, on every outbox item: replies,
+     `parts`, reactions, `silent` (a `proactive` item has no
+     `reply_nonce`: REACHING OUT ON YOUR OWN; an item queued before
+     sequence numbers has no `seq` to copy — leave it out). The monitor refuses an outbox item
      that lacks its item's nonce, names any other message (even one in
      `history`) or an item no longer open, or posts outside that
      item's channel; the item then stays unanswered. To post elsewhere
@@ -120,7 +125,10 @@ Being queued is not an order to speak.
   a `silent` item when nothing is left. The monitor also drops a draft
   superseded before sending, but only from what it had recorded when
   the send came due — anything newer than `history` is still yours to
-  judge the same way.
+  judge the same way. Another run may be drafting a reply to a nearby
+  message at the same time (see step 1): judge only your item from
+  the `history` you were given — the monitor drops a draft superseded
+  before sending.
 - DMs (`kind: "dm"`) are private and always addressed to you: reply
   1:1, no mention needed.
 - Stay silent (a `silent` item) when a reply would be noise: people

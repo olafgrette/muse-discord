@@ -1238,6 +1238,44 @@ def queue_edit(add=(), drop=None):
         return _queue_apply(add, drop)
 
 
+def next_channel_seq(state, channel_id, queue=None):
+    """The next per-channel sequence number for a queue item (design
+    §2): strictly increasing per channel, minted at queue time in
+    arrival order, never reset. The counter lives in
+    state["channel_seq"]; minting also repairs a lost counter from
+    the highest seq among currently queued items in the channel, so
+    a reset counter can never mint a seq below an open item's. Seqs
+    are tracing only; replies send in completion order. A channel_id
+    of None (a proactive slot, which names no channel) mints under
+    its own key. Minting happens in the single-threaded main loop, so
+    no lock is needed."""
+    key = str(channel_id)
+    counters = state.setdefault("channel_seq", {})
+    try:
+        highest = int(counters.get(key) or 0)
+    except (TypeError, ValueError):
+        highest = 0
+    items = list(queue) if queue is not None else []
+    try:
+        items += load_queue()
+    except Exception:
+        pass
+    for q in items:
+        if not isinstance(q, dict):
+            continue
+        if str(q.get("channel_id")) != key:
+            continue
+        try:
+            s = int(q.get("seq") or 0)
+        except (TypeError, ValueError):
+            s = 0
+        if s > highest:
+            highest = s
+    nxt = highest + 1
+    counters[key] = nxt
+    return nxt
+
+
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE) as f:
@@ -6675,6 +6713,12 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
     # set one here (abilities.reminders).
     item["watches"] = watch_card(author_id, guild_id, dm, from_bot, here,
                                  author_matches)
+    # Per-channel sequence number (design §2): minted here, at queue
+    # time, from the in-memory queue (which may hold items not yet
+    # written to the file) — the helper also repairs a lost counter
+    # from the highest open seq. Seqs are tracing only; replies send
+    # in completion order.
+    item["seq"] = next_channel_seq(state, msg["channel_id"], queue)
     queue.append(item)
     burst_note = f" (+{len(fragments)} fragment(s))" if fragments else ""
     # An owner's own DM: every outbox item that answers it, settles it
@@ -7361,6 +7405,50 @@ def presend_check(state, item, qid, index):
     return None
 
 
+def _sibling_answered(state, item, qid, index):
+    """True when a bot reply to an earlier item in this channel landed
+    after this item was queued (design §8): the earlier sibling may
+    already have answered this item's premise. Telemetry only — the
+    reply still sends; replies land in completion order, so the
+    sibling's may already be out. The history is a rolling window, so
+    an older sibling reply that scrolled out is missed (an
+    under-count)."""
+    if not qid:
+        return False
+    cid = str(item.get("channel_id") or "")
+    hist = (state.get("history") or {}).get(cid, [])
+    if not hist:
+        return False
+    try:
+        trigger_n = int(qid)
+    except (TypeError, ValueError):
+        return False
+    queued_at = (state.get("queued_at") or {}).get(str(qid))
+    if not isinstance(queued_at, (int, float)):
+        queued_at = _snowflake_ts(qid) or 0
+    for h in hist:
+        if not h.get("bot"):
+            continue
+        rt = h.get("reply_to")
+        if not rt:
+            continue
+        try:
+            if int(rt) >= trigger_n:
+                continue
+            if (_snowflake_ts(h["id"]) or 0) <= queued_at:
+                continue
+        except (TypeError, ValueError, KeyError):
+            continue
+        return True
+    return False
+
+
+# Ordering gate dropped 2026-11-25 (Olaf): quick answers must not
+# wait behind a slow item (e.g. an image-gen request). Replies send
+# in completion order, each threaded to the message it answers;
+# the per-channel seq minting stays for tracing only.
+
+
 def process_outbox(state):
     """Send replies drafted by the worker, with output guardrails + dedup.
 
@@ -7414,8 +7502,9 @@ def process_outbox(state):
             continue
         # Then: it answers an open queue item it was handed (its
         # reply_nonce), in that item's channel; a fire's answer too.
+        elsewhere = bound_elsewhere(state, item)
         stray = own_channel_problem(state, item, index)
-        if not bound_elsewhere(state, item):
+        if not elsewhere:
             note_reply_nonce(state, stray)
         if stray:
             _refuse(rejects, item, stray)
@@ -7574,6 +7663,12 @@ def process_outbox(state):
                         detail=sched[2])
             else:
                 _settle(state, item, "replied", replied=True)
+                # Sibling-bot-answer gap (design §8): an earlier
+                # sibling's reply may already have answered this
+                # item's premise. Counted, not acted on — the count
+                # is the evidence for a future re-draft path.
+                if _sibling_answered(state, item, qid, index):
+                    TM.count("sibling_answered")
                 if not sched:
                     save_facts(state, item, memory_of)
                     scratchpad_apply(state, item, scratchpad_ops)
@@ -8131,6 +8226,9 @@ def watch_enqueue(state, q):
     if owner_dm and fid not in (state.get("nl_nonces") or {}):
         nl_mint_nonce(state, fid, q["channel_id"])
     reply_nonce_mint(state, fid)
+    # Per-channel sequence number (design §2), same mint as mentions
+    # (tracing only; replies send in completion order).
+    q["seq"] = next_channel_seq(state, q["channel_id"])
     queue_edit(add=[q])
     items = (q.get("reminder") or {}).get("items") or []
     print(f"Queued a reminder for {q.get('author')} in "

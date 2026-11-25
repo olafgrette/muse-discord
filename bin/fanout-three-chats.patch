@@ -1,0 +1,704 @@
+diff --git a/.gitignore b/.gitignore
+index ab95d32..475438e 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -14,6 +14,7 @@ watchdog-hook.out.*
+ 
+ # Runtime state and queues (created by the monitor)
+ state.json
++worker-leases.json
+ reply_queue.json
+ reply_outbox.json
+ reply_outbox.processing.json
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+index 3a3b4f7..523bd83 100644
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -1381,6 +1381,10 @@ and backoff); 0 is honoured where it means something.
+ | `engine.coalesce_seconds` | `behavior.coalesce_seconds` | 5 | Longest wait to fold a burst into one item (0: none) |
+ | `engine.max_reply_chars` | `behavior.max_reply_chars` | 1800 | Ceiling on one reply, 1-2000 (clamped) |
+ | `engine.guild_ids` | `bot.guild_ids` | `[]` | Only these servers; empty: every server |
++| `engine.parallel_workers` | new | `off` | Fan-out kill-switch: `off` = one worker chat, `on` = claim-and-assign across worker chats |
++| `engine.parallel_channels` | new | `[]` | Only these channels fan out; empty = all |
++| `engine.parallel_global` | new | 3 | Max concurrent in-flight drafts overall |
++| `engine.parallel_per_channel` | new | 3 | Max concurrent in-flight drafts in one channel |
+ 
+ ### Old settings
+ 
+diff --git a/bin/claim-assign.py b/bin/claim-assign.py
+new file mode 100644
+index 0000000..c7b2ab0
+--- /dev/null
++++ b/bin/claim-assign.py
+@@ -0,0 +1,226 @@
++#!/usr/bin/env python3
++"""Claim-and-assign for muse-discord's Fallback B fan-out.
++
++Reads one JSON object on stdin and prints one JSON object on stdout:
++{"leases": <new worker-leases.json>, "mine": [<queue items assigned
++to this hook's chat>]}.
++
++Input:
++  due: narrowed due items (full queue objects, queue order)
++  open_ids: message_ids of open items
++  queued_ids: message_ids of everything in the queue file
++  answered_ids: ids with a valid outbox entry (incl. burst fragments)
++  open_channels: {message_id: channel_id} for open items
++  leases: current worker-leases.json content (normalized)
++  par_on: bool, par_channels: [channel ids] ([] = all),
++  par_global: int, par_per_channel: int
++  my_index: this hook's chat index
++  now: epoch seconds, lease_secs: int
++
++Rules (DESIGN-phase2-parallel.md §B.3/§B.4/§B.7):
++- An item is already mine when a live lease names my chat (its lease
++  timestamp is refreshed on pickup); otherwise unleased items are
++  assigned round-robin over idle chats.
++- Idle = no live lease on an open item with no outbox entry yet.
++- Dead: a chat whose hook has not run in a full lease cycle is dead
++  and skipped (a missing last_seen means "never ran", i.e. alive).
++  If every chat looks dead, none is (a quiet period ages them all).
++  NOTE: this differs from §B.7's literal rule (last_seen updated
++  only when an outbox entry appears for a leased item). That rule
++  cannot tell an idle chat from a dead one: a chat idle for >600s
++  would look dead, never be assigned work, never complete anything,
++  and so look dead forever; and after a quiet night every chat would
++  look dead at once. Stamping last_seen on every poll run (hook
++  liveness) plus on completion avoids both traps. A worker that
++  never starts despite its hook running is still bounded by lease
++  expiry (600s) plus the §4 watchdog.
++- Caps (fan-out only): at most par_per_channel in-flight drafts in
++  one channel, par_global overall. Owner items are exempt from the
++  caps but still need an idle chat. Items outside parallel_channels
++  (the canary list) go to chat 0 only and do not move the pointer.
++- When fan-out is off, every due item goes to chat 0 (today's
++  batching) and the pointer does not move.
++- Leases for items that left the queue are pruned; the chat that
++  held one is marked as having completed work (last_seen refresh).
++"""
++import json
++import sys
++
++
++def live(entry, now, lease_secs):
++    return (
++        isinstance(entry, dict)
++        and isinstance(entry.get("at"), (int, float))
++        and (entry["at"] + lease_secs) > now
++    )
++
++
++def chat_of(entry):
++    return entry.get("chat", 0) if isinstance(entry, dict) else 0
++
++
++def is_owner_dm(item):
++    kind = item.get("kind")
++    settings = item.get("settings") or {}
++    if kind == "proactive":
++        return True
++    if kind == "dm" or (
++        kind in ("reminder", "watch-met")
++        and (settings.get("where") or "") == "dm"
++    ):
++        return (settings.get("speaker") or "") == "owner"
++    return False
++
++
++def is_owner_item(item):
++    if is_owner_dm(item):
++        return True
++    settings = item.get("settings") or {}
++    return bool(item.get("owner_command")) or (
++        settings.get("speaker") or ""
++    ) == "owner"
++
++
++def main():
++    d = json.load(sys.stdin)
++    due = d.get("due") or []
++    open_ids = set(d.get("open_ids") or [])
++    queued_ids = set(d.get("queued_ids") or [])
++    answered_ids = set(d.get("answered_ids") or [])
++    open_ch = d.get("open_channels") or {}
++    leases = d.get("leases") or {}
++    woken = dict(leases.get("woken") or {})
++    chats = leases.get("chats") or [0]
++    try:
++        chats = [int(c) for c in chats]
++    except (TypeError, ValueError):
++        chats = [0]
++    if not chats:
++        chats = [0]
++    last_seen = dict(leases.get("last_seen") or {})
++    restart = leases.get("restart") or {"next": 0, "fails": 0}
++    now = d["now"]
++    lease_secs = d["lease_secs"]
++    my_index = d["my_index"]
++    par_on = bool(d.get("par_on"))
++    par_channels = {str(c) for c in (d.get("par_channels") or [])}
++    par_global = max(1, int(d.get("par_global") or 3))
++    par_per_channel = max(1, int(d.get("par_per_channel") or 3))
++
++    # The pool this run may assign into: the shared chat list, capped
++    # by parallel_global; a single chat when fan-out is off.
++    pool = chats[:par_global] if par_on else [0]
++    if not pool:
++        pool = [0]
++
++    # This hook ran now: hook liveness (see the module docstring).
++    last_seen[str(my_index)] = now
++
++    # Prune leases for items that left the queue: they settled (sent
++    # or dropped), so the chat that held them completed work. Leases
++    # for items with an outbox entry also refresh last_seen, but the
++    # lease itself is kept while the item is still queued (its outbox
++    # entry may be briefly unreadable).
++    for mid in list(woken):
++        if mid not in queued_ids:
++            last_seen[str(chat_of(woken[mid]))] = now
++            del woken[mid]
++    for mid in answered_ids:
++        entry = woken.get(mid)
++        if entry is not None:
++            last_seen[str(chat_of(entry))] = now
++
++    # Dead chats: hook silent for a full lease cycle. A missing
++    # last_seen means the chat never ran (fresh registration): alive.
++    # All stale at once (a quiet period) means none is dead.
++    stale = {
++        c
++        for c in pool
++        if last_seen.get(str(c)) is not None
++        and now - last_seen[str(c)] > lease_secs
++    }
++    dead = stale if len(stale) < len(pool) else set()
++
++    try:
++        pos = pool.index(int(leases.get("pointer") or 0))
++    except ValueError:
++        pos = 0
++
++    def inflight(channel=None):
++        n = 0
++        for mid, entry in woken.items():
++            if not live(entry, now, lease_secs):
++                continue
++            if mid not in open_ids or mid in answered_ids:
++                continue
++            if channel is not None and str(open_ch.get(mid)) != str(channel):
++                continue
++            n += 1
++        return n
++
++    def busy(chat):
++        for mid, entry in woken.items():
++            if chat_of(entry) != chat or not live(entry, now, lease_secs):
++                continue
++            if mid in open_ids and mid not in answered_ids:
++                return True
++        return False
++
++    mine = []
++    for item in due:
++        mid = item.get("message_id")
++        if not isinstance(mid, str):
++            continue
++        entry = woken.get(mid)
++        if (
++            entry is not None
++            and live(entry, now, lease_secs)
++            and chat_of(entry) == my_index
++        ):
++            # Already mine (claimed for me by another hook, or by a
++            # crashed run of mine): refresh the lease and wake it.
++            woken[mid] = {"chat": my_index, "at": now}
++            mine.append(item)
++            continue
++        channel = item.get("channel_id")
++        owner = is_owner_item(item)
++        if not par_on:
++            target = 0
++        elif par_channels and str(channel) not in par_channels and not owner:
++            # Outside the canary: chat 0 only, pointer untouched.
++            target = 0
++        else:
++            if not owner:
++                if inflight() >= par_global:
++                    continue
++                if channel is not None and inflight(channel) >= par_per_channel:
++                    continue
++            target = None
++            for k in range(len(pool)):
++                cand = pool[(pos + k) % len(pool)]
++                if cand in dead or busy(cand):
++                    continue
++                target = cand
++                pos = (pos + k + 1) % len(pool)
++                break
++            if target is None:
++                continue  # all busy/dead: leave unleased, next poll
++        woken[mid] = {"chat": target, "at": now}
++        if target == my_index:
++            mine.append(item)
++
++    out = {
++        "leases": {
++            "chats": chats,
++            "pointer": pool[pos] if pool else 0,
++            "woken": woken,
++            "last_seen": last_seen,
++            "restart": restart,
++        },
++        "mine": mine,
++    }
++    print(json.dumps(out, separators=(",", ":")))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/bin/doctor.py b/bin/doctor.py
+index 224efa3..2521550 100755
+--- a/bin/doctor.py
++++ b/bin/doctor.py
+@@ -39,7 +39,11 @@ import setup_common as C  # noqa: E402
+ 
+ HOOKS = (
+     # (stamp, what it is, how often it runs, older than this = problem)
+-    ("mention-watch", "wake hook (hooks/mention-watch.sh)", 5, 60),
++    # Three mention-watch installations (Fallback B fan-out): one per
++    # worker chat, each touching its own .seen-mention-watch-<index>.
++    ("mention-watch-0", "wake hook, chat 0 (hooks/mention-watch.sh)", 5, 60),
++    ("mention-watch-1", "wake hook, chat 1 (hooks/mention-watch.sh)", 5, 60),
++    ("mention-watch-2", "wake hook, chat 2 (hooks/mention-watch.sh)", 5, 60),
+     ("update-watch", "update hook (hooks/update-watch.sh)", 60, 300),
+     ("watchdog-hook", "watchdog hook (hooks/watchdog-hook.sh)", 600, 1800),
+     # Optional: only web watches need it (a note, never a problem).
+diff --git a/hooks/mention-watch.sh b/hooks/mention-watch.sh
+index 5de2fba..8ceb7d0 100755
+--- a/hooks/mention-watch.sh
++++ b/hooks/mention-watch.sh
+@@ -3,11 +3,16 @@
+ # Polls the queue the monitor writes (zero tokens: no network, no
+ # secrets of its own) and wakes a worker only for open items that no
+ # live lease covers:
+-# - Leases live in hook state (no lock file to forget). A wake carries
+-#   only unleased items, so a message arriving while a worker is busy
+-#   wakes a second worker for just that message; an item still open
+-#   after LEASE_SECS (its worker died) is handed out again. Items with a
+-#   valid outbox entry are never handed out.
++# - Leases live in one shared file, worker-leases.json (not hook
++#   state): three hook installations (this one plus -1 and -2, one per
++#   worker chat) poll the same queue, so leases must be shared or the
++#   three would triple-hand items. Claim-and-assign runs under flock
++#   on reply.lock, so two hooks never claim the same item; each hook
++#   wakes only its own share, round-robin over idle chats (idle-skip).
++#   A wake carries only unleased items, so a message arriving while a
++#   worker is busy wakes a second worker for just that message; an item
++#   still open after LEASE_SECS (its worker died) is handed out again.
++#   Items with a valid outbox entry are never handed out.
+ # - Capabilities: owner DMs (and fires in them), a heartbeat slot, and
+ #   an owner's server item holding a command or web watch nonce each
+ #   wake alone, and only that wake gets their nonces; every item's
+@@ -16,8 +21,8 @@
+ #   happy path is one append per item.
+ # - Monitor liveness: when the monitor process is gone (the VM was
+ #   replaced, say), it starts `watchdog.sh --from-hook` fully detached,
+-#   with a backoff in hook state (at once, then after 1, 2 and 5
+-#   minutes, then every 10) and never after a token rejection: the
++#   with a backoff in the shared lease file (at once, then after 1, 2
++#   and 5 minutes, then every 10) and never after a token rejection: the
+ #   scheduled watchdog run owns that, and everything else.
+ # It targets Muse's hook runtime ($HATCH_HOOK_RUNTIME; SETUP.md, step 5).
+ # Other runtimes can poll reply_queue.json themselves (PROTOCOL.md).
+@@ -32,21 +37,70 @@ PKG_DIR="${MUSE_DISCORD_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+ if [ -x "$PKG_DIR/.venv/bin/python3" ] && [ -e "$PKG_DIR/.venv/.muse-ok" ]; then
+     PATH="$PKG_DIR/.venv/bin:$PATH"
+ fi
++# Which worker chat this installation serves: the hook id's suffix
++# (-1/-2), or 0 for the original installation (no suffix).
++HOOK_INDEX=0
++if [[ ${HATCH_HOOK_ID:-} =~ -([0-9]+)$ ]]; then
++    HOOK_INDEX="${BASH_REMATCH[1]}"
++fi
+ # Proof for bin/doctor.py that this hook runs (never fails the hook).
+-touch "$PKG_DIR/.seen-mention-watch" 2>/dev/null || true
++touch "$PKG_DIR/.seen-mention-watch-$HOOK_INDEX" 2>/dev/null || true
+ QUEUE="$PKG_DIR/reply_queue.json"
+ OUTBOX="$PKG_DIR/reply_outbox.json"
+ SENDING="$PKG_DIR/reply_outbox.processing.json"
++LEASES="$PKG_DIR/worker-leases.json"
++LEASE_LOCK="$PKG_DIR/reply.lock"
+ LEASE_SECS=600
+-
+-# Hook state (one JSON object): .woken holds the item leases, .restart
+-# the monitor-restart backoff ({next, fails}).
+-state=$(hook_state_get 2>/dev/null \
+-    | jq -c 'if type == "object" then . else {} end' 2>/dev/null) \
+-    || state='{}'
+-[ -n "$state" ] || state='{}'
++DRY_RUN=0
++[ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ] && DRY_RUN=1
+ printf -v now '%(%s)T' -1
+ 
++# Engine fan-out config (config.yaml, fresh each run): parallel_workers
++# on/off, parallel_channels (canary list, [] = all), parallel_global,
++# parallel_per_channel. Defaults are single-chat behaviour, so a config
++# without these keys (or an unreadable one) changes nothing.
++{
++    read -r PAR_ON
++    read -r PAR_CHANNELS
++    read -r PAR_GLOBAL
++    read -r PAR_PER_CHANNEL
++} < <(python3 - "$PKG_DIR/config.yaml" 2>/dev/null <<'PY' || printf '0\n[]\n3\n3\n'
++import json
++import sys
++
++try:
++    import yaml
++
++    with open(sys.argv[1]) as f:
++        eng = (yaml.safe_load(f) or {}).get("engine") or {}
++    if not isinstance(eng, dict):
++        eng = {}
++    raw = eng.get("parallel_workers", "off")
++    on = raw is True or (isinstance(raw, str) and raw.lower() == "on")
++    chans = eng.get("parallel_channels") or []
++    if not isinstance(chans, list):
++        chans = []
++    chans = [str(c) for c in chans]
++    try:
++        glob = int(eng.get("parallel_global", 3))
++    except (TypeError, ValueError):
++        glob = 3
++    try:
++        per = int(eng.get("parallel_per_channel", 3))
++    except (TypeError, ValueError):
++        per = 3
++    print(1 if on else 0)
++    print(json.dumps(chans, separators=(",", ":")))
++    print(max(1, glob))
++    print(max(1, per))
++except Exception:
++    print(0)
++    print("[]")
++    print(3)
++    print(3)
++PY
++)
++
+ # ---- Monitor liveness (zero tokens; see the header) ----
+ # Alive when monitor.pid names a live monitor.py (read without touching
+ # its flock: probing the lock could make a monitor that is starting
+@@ -106,26 +160,75 @@ os.execvp("bash", ["bash", os.path.join(d, "watchdog.sh"), "--from-hook"])
+ PYEOF
+ }
+ 
++# ---- Shared leases (worker-leases.json, under flock) ----
++# All lease/restart/pointer state lives in this one file, so the three
++# hook installations share it. Take the exclusive flock on reply.lock
++# (the same lock the monitor and outbox-append take around queue/outbox
++# writes); every read-modify-write below happens inside it. The lock
++# hold is file operations only, never a network call or a model turn.
++# silent/wake exit the script (the runtime's emit ends the run), so a
++# silent out of this section releases the lock on process exit.
++exec 9>"$LEASE_LOCK"
++if ! flock -w 20 9; then
++    log "shared lease lock busy" '{}'
++    silent "shared lease lock busy" '{}'
++fi
++
++# Atomic write of $leases to the shared file (inside the lock).
++# Returns 0 on success; on failure the caller logs and goes silent
++# (the restart claim, if any, is preserved by the caller's fallback).
++write_leases() {
++    tmp_leases=$(mktemp "$LEASES.tmp.XXXXXX" 2>/dev/null) || return 1
++    printf '%s' "$leases" > "$tmp_leases" \
++        && mv -f "$tmp_leases" "$LEASES"
++}
++
++# Read the shared file (missing/corrupt -> empty, i.e. today's
++# single-chat behaviour with chats [0]). Migrate pre-fan-out
++# hook-state leases (chat 0's .woken) in: without this, a deploy
++# would re-hand items a worker is already drafting. Idempotent and
++# safe to repeat: entries already in the shared map win, and expired
++# ones are ignored by the due computation below. All three
++# installations' state files are read, so whichever hook runs first
++# after the deploy migrates the leases.
++leases=$(jq -c 'if type == "object" then . else {} end' "$LEASES" \
++    2>/dev/null) || leases='{}'
++[ -n "$leases" ] || leases='{}'
++leases=$(printf '%s' "$leases" | jq -c '
++    . + {chats: (.chats // [0]),
++         pointer: (.pointer // 0),
++         woken: (.woken // {}),
++         last_seen: (.last_seen // {}),
++         restart: (.restart // {"next": 0, "fails": 0})}')
++STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state}"
++old_woken='{}'
++for f in "$STATE_DIR"/muse-discord-mention-watch*.json; do
++    [ -f "$f" ] || continue
++    one=$(jq -c '.woken // {} | with_entries(.value =
++        {chat: 0, at: (.value | if type == "object" then .at // 0
++                       else . // 0 end)})' "$f" 2>/dev/null) || continue
++    old_woken=$(jq -cn --argjson a "$old_woken" --argjson b "$one" \
++        '$a + $b')
++done
++leases=$(printf '%s' "$leases" | jq -c --argjson old "$old_woken" \
++    '.woken = ($old + .woken)')
++
++# Monitor liveness, with the restart backoff in the shared file.
++restart_json=""
+ if [ -f "$PKG_DIR/watchdog.sh" ]; then
+-    rs_next=0
+-    rs_fails=0
+-    if [[ $state == *'"restart"'* ]]; then
+-        read -r rs_next rs_fails < <(printf '%s' "$state" \
+-            | jq -r '.restart | "\(.next // 0) \(.fails // 0)"' \
+-            2>/dev/null) || true
+-        [[ $rs_next =~ ^[0-9]+$ ]] || rs_next=0
+-        [[ $rs_fails =~ ^[0-9]+$ ]] || rs_fails=0
+-    fi
+-    restart=""
++    rs_next=$(printf '%s' "$leases" | jq -r '.restart.next // 0')
++    rs_fails=$(printf '%s' "$leases" | jq -r '.restart.fails // 0')
++    [[ $rs_next =~ ^[0-9]+$ ]] || rs_next=0
++    [[ $rs_fails =~ ^[0-9]+$ ]] || rs_fails=0
+     if monitor_alive; then
+         # Up for a whole backoff window: reset the backoff.
+         if [ "$rs_next" -gt 0 ] && [ "$now" -ge "$rs_next" ]; then
+-            restart=null
++            restart_json="null"
+             log "monitor is running again" '{"attempts":"'"$rs_fails"'"}'
+         fi
+     elif [ "$now" -ge "$rs_next" ]; then
+         if token_rejected; then
+-            restart="{\"next\":$((now + 600)),\"fails\":$rs_fails}"
++            restart_json="{\"next\":$((now + 600)),\"fails\":$rs_fails}"
+             log "monitor down after a token rejection; leaving it to the scheduled watchdog run" '{}'
+         else
+             rs_fails=$((rs_fails + 1))
+@@ -135,7 +238,7 @@ if [ -f "$PKG_DIR/watchdog.sh" ]; then
+                 3) wait_secs=300 ;;
+                 *) wait_secs=600 ;;
+             esac
+-            restart="{\"next\":$((now + wait_secs)),\"fails\":$rs_fails}"
++            restart_json="{\"next\":$((now + wait_secs)),\"fails\":$rs_fails}"
+             if start_watchdog; then
+                 log "monitor not running; started watchdog.sh" \
+                     '{"attempt":"'"$rs_fails"'","retry_after_secs":"'"$wait_secs"'"}'
+@@ -145,15 +248,41 @@ if [ -f "$PKG_DIR/watchdog.sh" ]; then
+             fi
+         fi
+     fi
+-    if [ -n "$restart" ]; then
+-        state=$(printf '%s' "$state" | jq -c --argjson r "$restart" \
++    if [ -n "$restart_json" ]; then
++        leases=$(printf '%s' "$leases" | jq -c --argjson r "$restart_json" \
+             'if $r == null then del(.restart) else .restart = $r end')
+-        hook_state_set "$state"
+     fi
+ fi
+ 
++# Stamp this hook's liveness on every poll run and write the shared
++# file back now, inside the lock — so even a queue-empty poll keeps
++# the signal fresh. The claim-and-assign idle-skip reads it: a chat
++# whose hook has not polled in 600s is dead and gets no new work;
++# missing last_seen = alive, so a fresh registration is never
++# skipped. Without this write the stamp would only land when the
++# hook had items to claim, and a dead chat would look alive forever.
++leases=$(printf '%s' "$leases" | jq -c --argjson idx "$HOOK_INDEX" \
++    --argjson now "$now" '.last_seen[($idx | tostring)] = $now')
++if [ "$DRY_RUN" -eq 0 ] && ! write_leases; then
++    log "shared lease file unwritable" '{}'
++    # The restart claim above would be lost with the write; chat 0
++    # falls back to the old hook-state record so the backoff survives,
++    # other chats simply retry next poll.
++    if [ "$HOOK_INDEX" -eq 0 ] && [ -n "$restart_json" ]; then
++        old_state=$(hook_state_get 2>/dev/null \
++            | jq -c 'if type == "object" then . else {} end' \
++            2>/dev/null) || old_state='{}'
++        printf '%s' "$old_state" | jq -c --argjson r "$restart_json" \
++            'if $r == null then del(.restart) else .restart = $r end' \
++            | hook_state_set
++    fi
++    exec 9>&-
++    silent "shared lease file unwritable" '{}'
++fi
++
+ # No queue file yet -> nothing to do
+ if [ ! -f "$QUEUE" ]; then
++    exec 9>&-
+     silent "no queue file" '{}'
+ fi
+ 
+@@ -251,16 +380,23 @@ open=$(printf '%s' "$queue" | jq -c --argjson answered "$answered" \
+     || open='[]'
+ count=$(printf '%s' "$open" | jq 'length')
+ if [ "$count" -eq 0 ]; then
++    exec 9>&-
+     silent "queue empty" '{}'
+ fi
+ 
+-woken=$(printf '%s' "$state" | jq -c '.woken // {}' 2>/dev/null) \
++woken=$(printf '%s' "$leases" | jq -c '.woken // {}' 2>/dev/null) \
+     || woken='{}'
+ 
+-# Due: open items with no live lease.
++# Due: open items with no live lease in the shared map, plus items
++# whose live lease names this hook's own chat (claimed for me by
++# another hook's round, or by a crashed run of mine: pick them up).
+ due=$(printf '%s' "$open" | jq -c --argjson w "$woken" --argjson now "$now" \
+-    --argjson lease "$LEASE_SECS" \
+-    '[.[] | select((($w[.message_id] // 0) + $lease) <= $now)]')
++    --argjson lease "$LEASE_SECS" --argjson my_index "$HOOK_INDEX" \
++    '[.[] | select(
++        ((($w[.message_id] | if type == "object" then (.at // 0)
++            else (. // 0) end) + $lease) <= $now)
++        or (($w[.message_id] | if type == "object" then (.chat // -1)
++            else -1 end) == $my_index))]')
+ # An owner DM without its nonce yet (the monitor mints one within
+ # seconds) waits, unleased: a run handed it could not answer it.
+ nonceless=$(printf '%s' "$due" | jq --argjson nonces "$all_nonces" \
+@@ -300,6 +436,7 @@ if [ "$waiting" != "[]" ]; then
+ fi
+ ndue=$(printf '%s' "$due" | jq 'length')
+ if [ "$ndue" -eq 0 ]; then
++    exec 9>&-
+     silent "a worker already holds every open item" \
+         '{"open":"'"$count"'"}'
+ fi
+@@ -343,11 +480,81 @@ if [ "$nowner" -eq 0 ]; then
+         ndue=$ncmd
+     fi
+ fi
++expired=$(printf '%s' "$due" | jq --argjson w "$woken" \
++    --argjson now "$now" --argjson lease "$LEASE_SECS" \
++    '[.[] | select($w[.message_id] != null and
++        ((($w[.message_id] | if type == "object" then (.at // 0)
++            else (. // 0) end) + $lease) <= $now))] | length')
++if [ "$expired" -gt 0 ]; then
++    log "re-waking: item lease expired" '{"items":"'"$expired"'"}'
++fi
++
++# Claim-and-assign (bin/claim-assign.py): for each due item, either it
++# is already leased to this chat (pick it up) or it is unleased and
++# gets round-robin over idle chats, stamped for every assigned item
++# including the other chats'. This hook wakes only its own share.
++# The shared file is written back atomically; on a dry run the write
++# is skipped, so testing never consumes a lease.
++claim_input=$(jq -cn --argjson due "$due" --argjson open "$open" \
++    --argjson answered "$answered" --argjson leases "$leases" \
++    --argjson queued "$queue" \
++    --argjson par_channels "$PAR_CHANNELS" \
++    --argjson par_on "$PAR_ON" --argjson par_global "$PAR_GLOBAL" \
++    --argjson par_per_channel "$PAR_PER_CHANNEL" \
++    --argjson now "$now" --argjson lease "$LEASE_SECS" \
++    --argjson my_index "$HOOK_INDEX" \
++    '{due: $due,
++      open_ids: [$open[] | .message_id | strings],
++      open_channels: ([$open[] | {key: (.message_id | tostring),
++        value: (.channel_id | tostring)}] | from_entries),
++      queued_ids: [$queued[]? | objects | .message_id | strings],
++      answered_ids: ([$answered[] | .ids[]? | strings] | unique),
++      leases: $leases,
++      par_on: ($par_on == 1), par_channels: $par_channels,
++      par_global: $par_global, par_per_channel: $par_per_channel,
++      now: $now, lease_secs: $lease, my_index: $my_index}')
++claim_out=$(printf '%s' "$claim_input" \
++    | python3 "$PKG_DIR/bin/claim-assign.py") \
++    || { log "claim-and-assign failed" '{}'; exec 9>&-;
++         silent "claim failed" '{}'; }
++new_leases=$(printf '%s' "$claim_out" | jq -c '.leases')
++mine=$(printf '%s' "$claim_out" | jq -c '.mine')
++if [ "$DRY_RUN" -eq 0 ]; then
++    leases="$new_leases"
++    if ! write_leases; then
++        log "shared lease file unwritable" '{}'
++        # The restart claim above would be lost with the write; chat 0
++        # falls back to the old hook-state record so the backoff
++        # survives, other chats simply retry next poll.
++        if [ "$HOOK_INDEX" -eq 0 ] && [ -n "$restart_json" ]; then
++            old_state=$(hook_state_get 2>/dev/null \
++                | jq -c 'if type == "object" then . else {} end' \
++                2>/dev/null) || old_state='{}'
++            printf '%s' "$old_state" | jq -c --argjson r "$restart_json" \
++                'if $r == null then del(.restart) else .restart = $r end' \
++                | hook_state_set
++        fi
++        exec 9>&-
++        silent "shared lease file unwritable" '{}'
++    fi
++fi
++exec 9>&-
++
++# This hook's own share only. Empty when every due item went to the
++# other chats: nothing to wake, they pick theirs up on their next poll.
++due="$mine"
++ndue=$(printf '%s' "$due" | jq 'length')
++if [ "$ndue" -eq 0 ]; then
++    silent "items assigned to other chats" '{}'
++fi
+ # A wake of owner DMs only carries each item's owner_dm_nonce (the
+ # capability every outbox item for an owner DM must echo; PROTOCOL.md).
+ # The monitor keeps the nonces out of the queue file, in a private file
+ # only this hook reads, so a worker woken for anything else never sees
+ # one.
++nowner=$(printf '%s' "$due" | jq -c "$OWNER_DM"'[.[] | select(owner_dm)] | length')
++ncmd=$(printf '%s' "$due" | jq -c '[.[] | select(
++    .owner_command == true or (.settings.speaker? // "") == "owner")] | length')
+ nonces='{}'
+ if [ "$nowner" -gt 0 ] && [ "$nowner" -eq "$ndue" ]; then
+     nonces=$all_nonces
+@@ -358,23 +565,6 @@ cmds='{}'
+ if [ "$nowner" -eq "$ndue" ] || [ "$ncmd" -eq "$ndue" ]; then
+     cmds=$cmd_nonces
+ fi
+-expired=$(printf '%s' "$due" | jq --argjson w "$woken" \
+-    '[.[] | select($w[.message_id] != null)] | length')
+-if [ "$expired" -gt 0 ]; then
+-    log "re-waking: item lease expired" '{"items":"'"$expired"'"}'
+-fi
+-
+-# Leases: keep the ones of items still queued (answered ones too, in case
+-# their outbox entry is briefly unreadable), stamp the items this wake
+-# hands out. The rest of the hook state (.restart) is kept as is.
+-# hook_state_set is a no-op on dry runs, so testing never consumes a detection.
+-queued=$(jq -c '[.[]? | objects | .message_id | strings]' "$QUEUE" \
+-    2>/dev/null) || queued='[]'
+-leases=$(jq -cn --argjson ids "$queued" --argjson due "$due" \
+-    --argjson w "$woken" --argjson now "$now" --argjson st "$state" '
+-    $st + {woken: (($w | with_entries(select(.key as $k | $ids | index($k))))
+-        + ($due | map({key: .message_id, value: $now}) | from_entries))}')
+-hook_state_set "$leases"
+ 
+ # The persona text (persona in config.yaml, old layout persona.file,
+ # relative to the package dir; default persona.md), so the worker need
+@@ -398,10 +588,11 @@ print(os.path.join(sys.argv[2], os.path.expanduser(name or "persona.md")))
+ PY
+ ) || persona_file="$PKG_DIR/persona.md"
+ 
+-# Usage counts (telemetry.py): one line per wake, once a monitor that
+-# keeps them (telemetry.json) has run; it counts and removes the file.
++# Usage counts (telemetry.py): one line per wake, carrying this hook's
++# chat index, once a monitor that keeps them (telemetry.json) has run;
++# it counts and removes the file.
+ [ -e "$PKG_DIR/telemetry.json" ] \
+-    && { echo >> "$PKG_DIR/telemetry.wakes"; } 2>/dev/null || true
++    && { echo "$HOOK_INDEX" >> "$PKG_DIR/telemetry.wakes"; } 2>/dev/null || true
+ 
+ if [ -r "$persona_file" ]; then
+     persona_args=(--rawfile persona "$persona_file")
+diff --git a/muse_settings.py b/muse_settings.py
+index a2adb3c..2491c18 100644
+--- a/muse_settings.py
++++ b/muse_settings.py
+@@ -58,6 +58,8 @@ CHANNEL_SHORT = {"replies": "who.replies", "notes": "style.notes"}
+ ENGINE_KEYS = {
+     "rest_poll_seconds": None, "discovery_refresh_minutes": None,
+     "coalesce_seconds": None, "max_reply_chars": None, "guild_ids": None,
++    "parallel_workers": None, "parallel_channels": None,
++    "parallel_global": None, "parallel_per_channel": None,
+     "sweep": {"every_cycles", "grace_seconds", "max_age_hours",
+               "max_recoveries"},
+     "backoff": {"initial_seconds", "max_seconds"},

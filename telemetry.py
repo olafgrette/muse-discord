@@ -82,7 +82,7 @@ REFUSAL_CODES = (
 SOURCES = ("settings", "dm", "cli")
 PRESETS = ("friends", "community", "work")
 COUNTERS = ("messages_seen", "queued", "replies_sent", "quarantined",
-            "wakes", "media_sent", "restarts")
+            "wakes", "media_sent", "restarts", "sibling_answered")
 OS_FAMILIES = ("linux", "darwin", "windows", "freebsd", "openbsd")
 FEATURES = {
     # name: allowed values (anything else is reported as "other")

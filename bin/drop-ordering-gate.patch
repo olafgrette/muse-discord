@@ -1,0 +1,804 @@
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+index 9fc954d..a2aff1e 100644
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -41,7 +41,7 @@ with its lease refreshed from the wake.
+ 
+ The payload is `{count, persona, items}`: each item is the queue item
+ without `guild_id`, `timestamp`, `queued_at` or fields a plugin added,
+-plus its per-channel `seq` (Ordering) and the nonces below. A run gets an item's nonces only when it holds
++plus its per-channel `seq` and the nonces below. A run gets an item's nonces only when it holds
+ that item, and some items are handed out alone, so their power never
+ shares a context with anyone else's text. In this order:
+ 
+@@ -96,7 +96,7 @@ an item no longer in the queue is refused. Item fields:
+ | field | meaning |
+ | --- | --- |
+ | `message_id` | Discord id of the triggering message |
+-| `seq` | Per-channel sequence number, minted at queue time in arrival order (Ordering); an item queued before sequence numbers has none |
++| `seq` | Per-channel sequence number, minted at queue time in arrival order; an item queued before sequence numbers has none |
+ | `channel_id` | Channel to reply in |
+ | `channel_name` | e.g. `"My Server #general"`, or `"DM with <name>"` |
+ | `guild_id` | Server id, or null for DMs |
+@@ -135,7 +135,7 @@ anything appended meanwhile. Fields:
+ | field | meaning |
+ | --- | --- |
+ | `item` | The `message_id` of the queue item this answers. Always set it |
+-| `seq` | The queue item's `seq`, copied exactly (Ordering); the monitor orders delivery by the queue item's seq, so this is observability |
++| `seq` | The queue item's `seq`, copied exactly (tracing only; replies send in completion order) |
+ | `channel_id` | Required: that queue item's channel, nowhere else |
+ | `channel_name`, `author` | For logs only |
+ | `text` | The reply, OR `parts` (if both, `parts` wins) |
+@@ -171,10 +171,7 @@ first that fails decides:
+ 5. **Dedup**: a message already answered (`replied_to`) is never
+    answered twice (settled as `replied`, `duplicate suppressed`), so
+    overlapping workers never double-post.
+-6. **Ordering gate** (Sending): a draft waits in place while any
+-   earlier-seq item in its channel is unsettled; it is neither
+-   settled nor refused, and is reconsidered next pass.
+-7. **Pre-send recheck** (Sending): a draft superseded by what arrived
++6. **Pre-send recheck** (Sending): a draft superseded by what arrived
+    while it was drafted is settled `skipped`, not refused — its queue
+    item closes, and the newer message is answered on its own.
+ 
+@@ -206,23 +203,13 @@ may be mid-write), then moved to the rejected file whole.
+   delays a send. Fires and standalone posts answer nothing, so they
+   skip the check.
+ - **Ordering** (parallel drafting): several workers may draft at once,
+-  but sends stay serial and in trigger order. Every queue item
+-  carries a per-channel `seq`, minted at queue time in arrival order
+-  and persisted in `state.json` (`channel_seq`), so a restart never
+-  resets or duplicates it; an item queued before sequence numbers
+-  sorts earliest (seq 0). Before sending, the monitor holds a draft
+-  while any earlier-seq item in its channel is still unsettled
+-  (queued, drafting, or in the outbox unsent): the held draft waits
+-  in place — never reordered, never dropped, never sent out of turn —
+-  and other channels are never blocked. Fires, heartbeat slots and
+-  fresh standalone posts answer nothing, so they skip the gate;
+-  owner DMs and owner commands never wait at it (they wake alone),
+-  though their queue items still hold later items behind them.
+-  A held draft's first-held time is kept in `state["gate_held"]`; if
+-  the head stays unsettled past `engine.gate_hold_watchdog_secs`
+-  (900), the monitor logs `HEAD-OF-LINE STALL`, counts `gate_stalls`
+-  and DMs the owners once per channel per hour — it never reorders,
+-  drops or skips the head. When a reply does go out after an earlier
++  and replies send in completion order, each threaded to the message
++  it answers. Every queue item carries a per-channel `seq`, minted at
++  queue time in arrival order and persisted in `state.json`
++  (`channel_seq`), so a restart never resets or duplicates it; seqs
++  are tracing only. (The ordering gate was dropped 2026-11-25 on
++  Olaf's call: a quick answer must not wait behind a slow item, e.g.
++  an image-gen request.) When a reply goes out after an earlier
+   sibling's reply landed while it was queued, the monitor counts
+   `sibling_answered`: the earlier reply may already have answered
+   this item's premise, and the count is the evidence for a future
+@@ -1420,7 +1407,6 @@ and backoff); 0 is honoured where it means something.
+ | `engine.parallel_channels` | new | `[]` | Only these channels fan out; empty = all |
+ | `engine.parallel_global` | new | 3 | Max concurrent in-flight drafts overall |
+ | `engine.parallel_per_channel` | new | 3 | Max concurrent in-flight drafts in one channel |
+-| `engine.gate_hold_watchdog_secs` | new | 900 | Head-of-line watchdog: seconds a later draft may wait behind an unsettled earlier item before the owners are told (Ordering) |
+ 
+ ### Old settings
+ 
+diff --git a/bin/reapply-local-patches.sh b/bin/reapply-local-patches.sh
+index 7c12ff8..362e019 100755
+--- a/bin/reapply-local-patches.sh
++++ b/bin/reapply-local-patches.sh
+@@ -92,6 +92,22 @@
+ #    at the gate but still hold later items; fires and slots neither
+ #    hold nor block. Tests in tests/monitorfixes/test_parallel_phase2.py.
+ #    Apply AFTER fanout-three-chats.patch (generated against that
++#    tree). NOTE: the gate half of this patch was removed again the
++#    same morning by drop-ordering-gate.patch (below); the marker
++#    here is the seq minting, which survived, not the gate.
++#  - drop-ordering-gate.patch (2026-11-25, Olaf's call): the ordering
++#    gate was dropped — a quick answer must not wait behind a slow
++#    item (e.g. an expensive image-gen request); replies are threaded
++#    to their triggers, so completion order is fine, and the pre-send
++#    recheck (not the gate) handles corrections. Removes `gate_head`,
++#    its `process_outbox` call site, the 900s head-of-line watchdog
++#    + owner DM, the `gate_stalls` counter, and the
++#    `gate_hold_watchdog_secs` setting; keeps seq minting (tracing
++#    only), the re-wake fix, the pre-send recheck, and
++#    `sibling_answered`. Tests in
++#    tests/monitorfixes/test_parallel_phase2.py (gate/watchdog/owner
++#    classes removed; the other gate-touched tests reverted).
++#    Apply AFTER seq-ordering-gate.patch (generated against that
+ #    tree).
+ #
+ # Usage:
+@@ -166,7 +182,11 @@ check_patch "fanout-three-chats.patch" \
+   "$DIR/hooks/mention-watch.sh"
+ 
+ check_patch "seq-ordering-gate.patch" \
+-  "GATE_HOLD_WATCHDOG_SECS" \
++  "def next_channel_seq" \
++  "$DIR/monitor.py"
++
++check_patch "drop-ordering-gate.patch" \
++  "Ordering gate dropped 2026-11-25" \
+   "$DIR/monitor.py"
+ 
+ if [ "$CHECK_ONLY" = "1" ]; then
+diff --git a/monitor.py b/monitor.py
+index f6b3be3..c984cc6 100755
+--- a/monitor.py
++++ b/monitor.py
+@@ -1244,11 +1244,11 @@ def next_channel_seq(state, channel_id, queue=None):
+     arrival order, never reset. The counter lives in
+     state["channel_seq"]; minting also repairs a lost counter from
+     the highest seq among currently queued items in the channel, so
+-    a reset counter can never mint a seq below an open item's (the
+-    new item would sort earlier and jump the queue). A channel_id of
+-    None (a proactive slot, which names no channel) mints under its
+-    own key. Minting happens in the single-threaded main loop, so no
+-    lock is needed."""
++    a reset counter can never mint a seq below an open item's. Seqs
++    are tracing only; replies send in completion order. A channel_id
++    of None (a proactive slot, which names no channel) mints under
++    its own key. Minting happens in the single-threaded main loop, so
++    no lock is needed."""
+     key = str(channel_id)
+     counters = state.setdefault("channel_seq", {})
+     try:
+@@ -3270,35 +3270,23 @@ def queue_index(state):
+     {message id: channel id} for every queued item, and "owners" the
+     same for every queued owner DM. The queue is the
+     one record of a queued item that nothing else evicts (item_meta and
+-    reply_aliases are bounded, and lost with state.json). The ordering
+-    gate (§3) also reads "seqs" {message id: per-channel seq, 0 when
+-    the item predates seqs}, "kinds" {message id: kind}, and "owner"
+-    {message id: True} for owner DMs and owner commands."""
++    reply_aliases are bounded, and lost with state.json)."""
+     try:
+         queue = load_queue()
+     except (OSError, ValueError):
+         queue = []
+     frags, owners, channels = {}, {}, {}
+-    seqs, kinds, owner = {}, {}, {}
+     for q in queue:
+         if not isinstance(q, dict) or not q.get("message_id"):
+             continue
+         mid = str(q["message_id"])
+         channels[mid] = str(q.get("channel_id") or "")
+-        try:
+-            seqs[mid] = int(q.get("seq") or 0)
+-        except (TypeError, ValueError):
+-            seqs[mid] = 0
+-        kinds[mid] = q.get("kind")
+-        if _queued_owner_dm(state, q) or q.get("owner_command"):
+-            owner[mid] = True
+         for f in q.get("burst_fragments") or []:
+             if isinstance(f, dict) and f.get("message_id"):
+                 frags[str(f["message_id"])] = mid
+         if _queued_owner_dm(state, q):
+             owners[mid] = str(q.get("channel_id") or "")
+-    return {"frags": frags, "owners": owners, "channels": channels,
+-            "seqs": seqs, "kinds": kinds, "owner": owner}
++    return {"frags": frags, "owners": owners, "channels": channels}
+ 
+ 
+ def trigger_of(state, mid, frags=None):
+@@ -6725,10 +6713,11 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
+     # set one here (abilities.reminders).
+     item["watches"] = watch_card(author_id, guild_id, dm, from_bot, here,
+                                  author_matches)
+-    # Per-channel sequence number (design §2): the ordering gate's
+-    # order key. Minted here, at queue time, from the in-memory queue
+-    # (which may hold items not yet written to the file) — the helper
+-    # also repairs a lost counter from the highest open seq.
++    # Per-channel sequence number (design §2): minted here, at queue
++    # time, from the in-memory queue (which may hold items not yet
++    # written to the file) — the helper also repairs a lost counter
++    # from the highest open seq. Seqs are tracing only; replies send
++    # in completion order.
+     item["seq"] = next_channel_seq(state, msg["channel_id"], queue)
+     queue.append(item)
+     burst_note = f" (+{len(fragments)} fragment(s))" if fragments else ""
+@@ -7420,9 +7409,10 @@ def _sibling_answered(state, item, qid, index):
+     """True when a bot reply to an earlier item in this channel landed
+     after this item was queued (design §8): the earlier sibling may
+     already have answered this item's premise. Telemetry only — the
+-    reply still sends, and the gate already guarantees it lands after
+-    the sibling's. The history is a rolling window, so an older
+-    sibling reply that scrolled out is missed (an under-count)."""
++    reply still sends; replies land in completion order, so the
++    sibling's may already be out. The history is a rolling window, so
++    an older sibling reply that scrolled out is missed (an
++    under-count)."""
+     if not qid:
+         return False
+     cid = str(item.get("channel_id") or "")
+@@ -7453,132 +7443,10 @@ def _sibling_answered(state, item, qid, index):
+     return False
+ 
+ 
+-# The ordering gate (design §3/§4): parallel drafting is safe only
+-# because sends stay serial and in trigger order. The gate holds a
+-# later draft while any earlier item in its channel is unsettled.
+-# The watchdog deadline is 600s lease + 150s p90 redraft + 150s
+-# margin; it alerts, never reorders or drops (skipping the head
+-# would lose a reply the user asked for).
+-GATE_HOLD_WATCHDOG_SECS = 900
+-GATE_HOLD_DM_EVERY_SECS = 3600
+-
+-
+-def _gate_watchdog_secs():
+-    """The head-of-line watchdog deadline in seconds, from the engine
+-    config (design §10); 900 when unset or unusable."""
+-    try:
+-        v = int(settings().engine.get(
+-            "gate_hold_watchdog_secs", GATE_HOLD_WATCHDOG_SECS))
+-    except Exception:
+-        return GATE_HOLD_WATCHDOG_SECS
+-    return min(86400, max(60, v))
+-
+-
+-def gate_head(state, item, qid, index, settled, remaining):
+-    """The earlier queue item holding this outbox item's channel, or
+-    None when it may send. `settled` / `remaining` are this pass's
+-    lists so far: items settled earlier in the pass no longer block
+-    (their queue entries are removed only after the loop), while
+-    drafts still waiting in the pass (held, retrying, settings
+-    retry) still hold it. Owner DMs and owner commands never wait
+-    at the gate — they wake alone and their replies are
+-    owner-directed — but their queue items still block later items
+-    (rule (a)), so strict order is preserved around them."""
+-    if not qid:
+-        return None
+-    t = trigger_of(state, qid, index["frags"])
+-    cid = index["channels"].get(t) or ""
+-    if not cid:
+-        return None
+-    if index["owner"].get(t):
+-        return None
+-    my_key = (index["seqs"].get(t, 0), t)
+-    settled_qids = set()
+-    for s in settled:
+-        if not isinstance(s, dict):
+-            continue
+-        sq = _answered_id(state, s)
+-        if sq:
+-            settled_qids.add(trigger_of(state, sq, index["frags"]))
+-    # (a) An earlier open queue item in this channel. Fires and slots
+-    # never block: their ordering relative to mentions was never
+-    # specified, and a due reminder must not stall a channel's
+-    # mentions (nor the reverse).
+-    for mid, ch in index["channels"].items():
+-        if ch != cid or mid == t or mid in settled_qids:
+-            continue
+-        if index["kinds"].get(mid) in ("reminder", "watch-met", PRO_KIND):
+-            continue
+-        if (index["seqs"].get(mid, 0), mid) < my_key:
+-            return mid
+-    # (b) An earlier item whose draft is still waiting in this pass.
+-    # Its queue item may already have settled above, but the draft
+-    # itself has not, so it still holds the channel.
+-    for r in remaining:
+-        if not isinstance(r, dict):
+-            continue
+-        rq = _answered_id(state, r)
+-        if not rq:
+-            continue
+-        rt = trigger_of(state, rq, index["frags"])
+-        if rt == t:
+-            continue
+-        if index["kinds"].get(rt) in ("reminder", "watch-met", PRO_KIND):
+-            continue
+-        if (index["channels"].get(rt) or r.get("channel_id")) != cid:
+-            continue
+-        if (index["seqs"].get(rt, 0), rt) < my_key:
+-            return rt
+-    return None
+-
+-
+-def gate_note_held(state, qid, head_qid, channel_id, now=None,
+-                   watchdog_secs=GATE_HOLD_WATCHDOG_SECS):
+-    """Record that qid first reached the gate while blocked (design
+-    §4). Returns True when the head-of-line stall alert fires: the
+-    held item has been blocked for watchdog_secs, logged once per
+-    held item, with the owners DM'd once per channel per hour. The
+-    item stays held — the watchdog alerts, never reorders or drops."""
+-    now = time.time() if now is None else now
+-    held = state.setdefault("gate_held", {})
+-    first = held.get(str(qid))
+-    if first is None:
+-        held[str(qid)] = now
+-        _keep_last(held, 50)
+-        return False
+-    if now - first < watchdog_secs:
+-        return False
+-    alerted = state.setdefault("gate_stall_alerted", {})
+-    if str(qid) in alerted:
+-        return False
+-    alerted[str(qid)] = now
+-    _keep_last(alerted, 50)
+-    TM.count("gate_stalls")
+-    name = (CHANNELS.get(str(channel_id)) or {}).get("name") \
+-        or str(channel_id)
+-    print(f"HEAD-OF-LINE STALL in {name}: reply to {head_qid} "
+-          f"unsettled for {int(now - first)}s; later drafts are "
+-          f"waiting. Nothing was dropped or reordered.", flush=True)
+-    last_dm = (state.setdefault("gate_stall_dm", {}) or {}).get(
+-        str(channel_id))
+-    if last_dm is None or now - last_dm >= GATE_HOLD_DM_EVERY_SECS:
+-        state["gate_stall_dm"][str(channel_id)] = now
+-        notify_owners(
+-            f"Head-of-line stall in {name}: the reply to {head_qid} "
+-            f"has been unsettled for over {int(watchdog_secs)}s, so "
+-            f"later replies in that channel are waiting behind it. "
+-            f"Nothing was dropped or reordered — the channel unblocks "
+-            f"when the head settles (its lease expiring re-hands it).")
+-    return True
+-
+-
+-def gate_clear_held(state, qid):
+-    """Forget a held item's first-held time (it unblocked): the
+-    watchdog clock restarts if it is ever held again."""
+-    if qid is None:
+-        return
+-    (state.get("gate_held") or {}).pop(str(qid), None)
+-    (state.get("gate_stall_alerted") or {}).pop(str(qid), None)
++# Ordering gate dropped 2026-11-25 (Olaf): quick answers must not
++# wait behind a slow item (e.g. an image-gen request). Replies send
++# in completion order, each threaded to the message it answers;
++# the per-channel seq minting stays for tracing only.
+ 
+ 
+ def process_outbox(state):
+@@ -7613,7 +7481,6 @@ def process_outbox(state):
+     settled = []
+     index = queue_index(state)
+     frags = index["frags"]
+-    watchdog_secs = _gate_watchdog_secs()
+     for item in outbox:
+         _OUTBOX_CURRENT["key"] = _outbox_key(item)  # see outbox_pass
+         problem = _outbox_problem(item)
+@@ -7728,26 +7595,6 @@ def process_outbox(state):
+         if retry.get("next", 0) > time.time():
+             remaining.append(item)  # waiting out the gap after a failure
+             continue
+-        # Ordering gate (design §3): a later draft waits while any
+-        # earlier item in its channel is unsettled. A held item goes
+-        # to `remaining` (like a retry-wait): not settled, not
+-        # refused, no ledger entry, reconsidered next pass in place,
+-        # its _retry untouched (the gate is not a send failure).
+-        # Fires and fresh standalone posts answer nothing, so they
+-        # skip the gate; a standalone that names an item is a reply
+-        # and goes through it. Owner items never wait (they wake
+-        # alone), and a held reply an owner released sends as the
+-        # owner chose (bound_elsewhere).
+-        if fire is None and not (
+-                item.get("standalone") and not item.get("item")
+-                and not item.get("reply_to")) and not elsewhere:
+-            head = gate_head(state, item, qid, index, settled, remaining)
+-            if head is not None:
+-                gate_note_held(state, qid, head, item.get("channel_id"),
+-                               watchdog_secs=watchdog_secs)
+-                remaining.append(item)
+-                continue
+-            gate_clear_held(state, qid)
+         # Pre-send recheck: what arrived in the channel while the
+         # worker was drafting. A retraction, a corrected premise, or
+         # an answer already given makes this draft stale: drop it
+@@ -7818,10 +7665,8 @@ def process_outbox(state):
+                 _settle(state, item, "replied", replied=True)
+                 # Sibling-bot-answer gap (design §8): an earlier
+                 # sibling's reply may already have answered this
+-                # item's premise. Counted, not acted on — the gate
+-                # already guarantees this reply lands after the
+-                # sibling's; the count is the evidence for a future
+-                # re-draft path.
++                # item's premise. Counted, not acted on — the count
++                # is the evidence for a future re-draft path.
+                 if _sibling_answered(state, item, qid, index):
+                     TM.count("sibling_answered")
+                 if not sched:
+@@ -8381,9 +8226,8 @@ def watch_enqueue(state, q):
+     if owner_dm and fid not in (state.get("nl_nonces") or {}):
+         nl_mint_nonce(state, fid, q["channel_id"])
+     reply_nonce_mint(state, fid)
+-    # Per-channel sequence number (design §2), same mint as mentions:
+-    # a fire without one would sort as earliest in its channel and
+-    # could block mentions behind it.
++    # Per-channel sequence number (design §2), same mint as mentions
++    # (tracing only; replies send in completion order).
+     q["seq"] = next_channel_seq(state, q["channel_id"])
+     queue_edit(add=[q])
+     items = (q.get("reminder") or {}).get("items") or []
+diff --git a/muse_settings.py b/muse_settings.py
+index 27c9ce3..2491c18 100644
+--- a/muse_settings.py
++++ b/muse_settings.py
+@@ -60,7 +60,6 @@ ENGINE_KEYS = {
+     "coalesce_seconds": None, "max_reply_chars": None, "guild_ids": None,
+     "parallel_workers": None, "parallel_channels": None,
+     "parallel_global": None, "parallel_per_channel": None,
+-    "gate_hold_watchdog_secs": None,
+     "sweep": {"every_cycles", "grace_seconds", "max_age_hours",
+               "max_recoveries"},
+     "backoff": {"initial_seconds", "max_seconds"},
+diff --git a/telemetry.py b/telemetry.py
+index 1ba5c3a..72ae0ac 100644
+--- a/telemetry.py
++++ b/telemetry.py
+@@ -82,8 +82,7 @@ REFUSAL_CODES = (
+ SOURCES = ("settings", "dm", "cli")
+ PRESETS = ("friends", "community", "work")
+ COUNTERS = ("messages_seen", "queued", "replies_sent", "quarantined",
+-            "wakes", "media_sent", "restarts", "sibling_answered",
+-            "gate_stalls")
++            "wakes", "media_sent", "restarts", "sibling_answered")
+ OS_FAMILIES = ("linux", "darwin", "windows", "freebsd", "openbsd")
+ FEATURES = {
+     # name: allowed values (anything else is reported as "other")
+diff --git a/tests/locking/test_locking.py b/tests/locking/test_locking.py
+index ba3f07f..b05450f 100644
+--- a/tests/locking/test_locking.py
++++ b/tests/locking/test_locking.py
+@@ -356,14 +356,7 @@ def test_retry_merges_with_appends():
+     write(m.OUTBOX_FILE, out)
+     with capture():
+         m.process_outbox(st)
+-    # The gate sends in trigger order, not outbox order: the merged-back
+-    # leftover (c, the latest trigger) waits behind a and b, then goes
+-    # out on the next pass. Nothing is lost.
+-    assert sent_texts() == ["flaky", "b"], sent_texts()
+-    assert [q["message_id"] for q in read(m.QUEUE_FILE)] == [c]
+-    with capture():
+-        m.process_outbox(st)
+-    assert sent_texts() == ["flaky", "b", "leftover"], sent_texts()
++    assert sent_texts() == ["leftover", "flaky", "b"], sent_texts()
+     assert read(m.QUEUE_FILE) == []
+ 
+ 
+diff --git a/tests/monitorfixes/test_parallel_phase2.py b/tests/monitorfixes/test_parallel_phase2.py
+index 45b9b4d..0dfdb86 100644
+--- a/tests/monitorfixes/test_parallel_phase2.py
++++ b/tests/monitorfixes/test_parallel_phase2.py
+@@ -1,6 +1,7 @@
+-"""Phase 2 parallel workers: per-channel sequence numbers (#2), the
+-send-side ordering gate (#3), the head-of-line watchdog (#4), the
+-sibling-bot-answer telemetry counter (#8), and the re-wake fix
++"""Phase 2 parallel workers: per-channel sequence numbers (#2, kept
++for tracing only — the send-side ordering gate was dropped
++2026-11-25 on Olaf's call, so replies send in completion order),
++the sibling-bot-answer telemetry counter (#8), and the re-wake fix
+ (claim-assign `mine`/`new` + the hook's wake-only-for-new rule).
+ 
+ Monitor tests run in-process (monitor_harness); claim-assign and hook
+@@ -66,7 +67,7 @@ def mkmsg(cid, author_id, content, n, reply_to=None, ref_msg=None,
+ def queue_trigger(mod, st, trigger, **kw):
+     """Enqueue one message directly; returns the queue item. The item
+     also goes into the queue file, as the monitor does when it enqueues
+-    (the ordering gate reads the file, not the in-memory list)."""
++    (the seq minting reads the file, not the in-memory list)."""
+     q = []
+     assert mod.enqueue_message(trigger, "Srv #general", st, q, **kw), \
+         "enqueue failed"
+@@ -169,219 +170,7 @@ class SeqMinting(unittest.TestCase):
+                                          mention=True))
+         self.assertEqual(c["seq"], 3,
+                          "a reset counter must never mint below an open "
+-                         "item's seq, or the new item would jump the queue")
+-
+-
+-class OrderingGate(unittest.TestCase):
+-    def _two(self):
+-        mod = H.load_monitor()
+-        st = new_state(mod)
+-        a = queue_trigger(mod, st, mkmsg(CHAN, "U1", "@Hex one?", 10,
+-                                         mention=True))
+-        b = queue_trigger(mod, st, mkmsg(CHAN, "U2", "@Hex two?", 11,
+-                                         mention=True))
+-        return mod, st, a, b
+-
+-    def test_gate_holds_later_until_earlier_settles(self):
+-        mod, st, a, b = self._two()
+-        draft_for(mod, st, b, "two")
+-        run_outbox(mod, st)
+-        self.assertEqual(sent_texts(mod), [],
+-                         "the later draft waits while the head is open")
+-        self.assertEqual([d["item"] for d in outbox_items(mod)],
+-                         [b["message_id"]],
+-                         "a held draft stays in the outbox, unrefused")
+-        self.assertEqual(ledger(mod)[b["message_id"]]["status"], "queued")
+-        self.assertIn(a["message_id"], queued_ids(mod))
+-        # Outbox order [B, A]: A sends, B is still held this pass.
+-        draft_many(mod, st, [(b, "two"), (a, "one")])
+-        run_outbox(mod, st)
+-        self.assertEqual([d.get("content") for d in sent_texts(mod)],
+-                         ["one"])
+-        self.assertEqual([d["item"] for d in outbox_items(mod)],
+-                         [b["message_id"]])
+-        # Next pass the head has settled: B goes out.
+-        run_outbox(mod, st)
+-        self.assertEqual([d.get("content") for d in sent_texts(mod)],
+-                         ["one", "two"])
+-        self.assertEqual(ledger(mod)[b["message_id"]]["status"], "replied")
+-        self.assertEqual(ledger(mod)[a["message_id"]]["status"], "replied")
+-
+-    def test_gate_releases_in_same_pass_when_earlier_settles_first(self):
+-        mod, st, a, b = self._two()
+-        # Outbox order [A, B]: A settles in this pass, so B's gate
+-        # check (which sees the pass's settled list) lets it through
+-        # at once — no systematic one-pass lag.
+-        draft_many(mod, st, [(a, "one"), (b, "two")])
+-        run_outbox(mod, st)
+-        self.assertEqual([d.get("content") for d in sent_texts(mod)],
+-                         ["one", "two"])
+-
+-    def test_gate_is_per_channel(self):
+-        mod = H.load_monitor()
+-        st = new_state(mod)
+-        a = queue_trigger(mod, st, mkmsg(CHAN, "U1", "@Hex one?", 10,
+-                                         mention=True))
+-        c = queue_trigger(mod, st, mkmsg(CHAN2, "U2", "@Hex other?", 11,
+-                                         mention=True))
+-        draft_for(mod, st, c, "other")
+-        run_outbox(mod, st)
+-        self.assertEqual([d.get("content") for d in sent_texts(mod)],
+-                         ["other"],
+-                         "a stuck head in channel A never blocks B")
+-        self.assertIn(a["message_id"], queued_ids(mod))
+-
+-    def test_legacy_item_without_seq_sorts_earliest(self):
+-        mod = H.load_monitor()
+-        st = new_state(mod)
+-        a = queue_trigger(mod, st, mkmsg(CHAN, "U1", "@Hex one?", 10,
+-                                         mention=True))
+-        # An item queued before sequence numbers: no seq at all.
+-        legacy = {"message_id": str(BASE + 9), "channel_id": CHAN,
+-                  "kind": "mention", "author": "U0", "author_id": "U0"}
+-        draft_many(mod, st, [(a, "one")])
+-        mod.queue_edit(add=[legacy])
+-        run_outbox(mod, st)
+-        self.assertEqual(sent_texts(mod), [],
+-                         "seq 0 sorts before seq 1, whatever its id")
+-        # Drafting the legacy item too: it sends first, and A follows
+-        # in the same pass once it settles.
+-        draft_many(mod, st, [(legacy, "legacy"), (a, "one")])
+-        run_outbox(mod, st)
+-        self.assertEqual([d.get("content") for d in sent_texts(mod)],
+-                         ["legacy", "one"])
+-
+-
+-class HeadOfLineWatchdog(unittest.TestCase):
+-    def test_watchdog_fires_at_900s_and_never_drops(self):
+-        mod = H.load_monitor()
+-        st = new_state(mod)
+-        a = queue_trigger(mod, st, mkmsg(CHAN, "U1", "@Hex one?", 10,
+-                                         mention=True))
+-        b = queue_trigger(mod, st, mkmsg(CHAN, "U2", "@Hex two?", 11,
+-                                         mention=True))
+-        t0 = 1_000_000.0
+-        self.assertFalse(mod.gate_note_held(st, b["message_id"],
+-                                            a["message_id"], CHAN, now=t0))
+-        self.assertIn(b["message_id"], st["gate_held"])
+-        self.assertFalse(mod.gate_note_held(st, b["message_id"],
+-                                            a["message_id"], CHAN,
+-                                            now=t0 + 899))
+-        out = io.StringIO()
+-        with contextlib.redirect_stdout(out):
+-            fired = mod.gate_note_held(st, b["message_id"],
+-                                       a["message_id"], CHAN, now=t0 + 900)
+-        self.assertTrue(fired)
+-        self.assertIn("HEAD-OF-LINE STALL", out.getvalue())
+-        self.assertIn(a["message_id"], out.getvalue())
+-        # The owners are DM'd once; the item is still open, not dropped.
+-        dms = [d for p, d in mod.api.posts
+-               if p == "/channels/DM1/messages"]
+-        self.assertEqual(len(dms), 1)
+-        self.assertIn("Head-of-line stall", dms[0]["content"])
+-        self.assertIn(b["message_id"], queued_ids(mod))
+-        # A second held item in the same channel alerts (log + count)
+-        # but the owner DM is throttled to once per channel per hour.
+-        c = queue_trigger(mod, st, mkmsg(CHAN, "U3", "@Hex three?", 12,
+-                                         mention=True))
+-        mod.gate_note_held(st, c["message_id"], a["message_id"], CHAN,
+-                           now=t0)
+-        out = io.StringIO()
+-        with contextlib.redirect_stdout(out):
+-            fired = mod.gate_note_held(st, c["message_id"],
+-                                       a["message_id"], CHAN, now=t0 + 900)
+-        self.assertTrue(fired)
+-        self.assertIn("HEAD-OF-LINE STALL", out.getvalue())
+-        self.assertEqual(len([d for p, d in mod.api.posts
+-                              if p == "/channels/DM1/messages"]), 1)
+-        # Once alerted, the same item does not alert again.
+-        self.assertFalse(mod.gate_note_held(st, b["message_id"],
+-                                            a["message_id"], CHAN,
+-                                            now=t0 + 901))
+-        # The watchdog never drops: the held draft is still there, and
+-        # nothing was posted in the channel (the DM above went to the
+-        # owner, not the channel).
+-        draft_for(mod, st, b, "two")
+-        run_outbox(mod, st)
+-        self.assertEqual([d for p, d in mod.api.posts
+-                          if p == f"/channels/{CHAN}/messages"], [])
+-        self.assertEqual([d["item"] for d in outbox_items(mod)],
+-                         [b["message_id"]])
+-
+-    def test_gate_clear_held_restarts_the_clock(self):
+-        mod = H.load_monitor()
+-        st = new_state(mod)
+-        a = queue_trigger(mod, st, mkmsg(CHAN, "U1", "@Hex one?", 10,
+-                                         mention=True))
+-        b = queue_trigger(mod, st, mkmsg(CHAN, "U2", "@Hex two?", 11,
+-                                         mention=True))
+-        mod.gate_note_held(st, b["message_id"], a["message_id"], CHAN,
+-                           now=1_000_000.0)
+-        mod.gate_clear_held(st, b["message_id"])
+-        self.assertNotIn(b["message_id"], st.get("gate_held", {}))
+-        self.assertFalse(mod.gate_note_held(st, b["message_id"],
+-                                            a["message_id"], CHAN,
+-                                            now=1_000_100.0),
+-                         "a re-held item starts a fresh 900s clock")
+-
+-    def test_watchdog_secs_reads_config(self):
+-        mod = H.load_monitor()
+-        self.assertEqual(mod._gate_watchdog_secs(), 900)
+-        mod.settings().engine["gate_hold_watchdog_secs"] = 60
+-        self.assertEqual(mod._gate_watchdog_secs(), 60)
+-        mod.settings().engine["gate_hold_watchdog_secs"] = 5
+-        self.assertEqual(mod._gate_watchdog_secs(), 60, "clamped")
+-        mod.settings().engine["gate_hold_watchdog_secs"] = "junk"
+-        self.assertEqual(mod._gate_watchdog_secs(), 900)
+-        del mod.settings().engine["gate_hold_watchdog_secs"]
+-        self.assertEqual(mod._gate_watchdog_secs(), 900)
+-
+-
+-class OwnerExemption(unittest.TestCase):
+-    def test_owner_dm_never_waits(self):
+-        mod = H.load_monitor()
+-        st = new_state(mod)
+-        dm1 = msg(DMCHAN, OWNER, "first", gid=None)
+-        dm2 = msg(DMCHAN, OWNER, "second", gid=None)
+-        q = []
+-        self.assertTrue(mod.enqueue_message(dm1, "DM with owner", st, q,
+-                                           dm=True))
+-        first = q[0]
+-        self.assertTrue(mod.enqueue_message(dm2, "DM with owner", st, q,
+-                                           dm=True))
+-        second = q[1]
+-        mod.queue_edit(add=q)
+-        mod.CHANNELS[DMCHAN] = {"name": "DM with owner"}
+-        # Only the second DM is drafted, while the first is unsettled.
+-        draft_many(mod, st, [(second, "second answer")],
+-                   owner_dm_nonce=st["nl_nonces"][second["message_id"]]
+-                   ["nonce"])
+-        run_outbox(mod, st)
+-        self.assertEqual([d.get("content") for d in sent_texts(mod)],
+-                         ["second answer"],
+-                         "owner items never wait at the gate")
+-        self.assertEqual(ledger(mod)[second["message_id"]]["status"],
+-                         "replied")
+-        self.assertIn(first["message_id"], queued_ids(mod))
+-
+-    def test_owner_command_blocks_later_mention(self):
+-        mod = H.load_monitor()
+-        st = new_state(mod)
+-        cmd = queue_trigger(mod, st, mkmsg(CHAN, OWNER, "@Hex pin this",
+-                                           10, mention=True))
+-        self.assertTrue(cmd["owner_command"])
+-        c = queue_trigger(mod, st, mkmsg(CHAN, "U2", "@Hex and this?", 11,
+-                                         mention=True))
+-        draft_for(mod, st, c, "and this")
+-        run_outbox(mod, st)
+-        self.assertEqual(sent_texts(mod), [],
+-                         "the owner's queue item still holds later items")
+-        # The owner's own draft sends at once (exempt), and the mention
+-        # follows once it settles.
+-        draft_many(mod, st, [(cmd, "pinned"), (c, "and this")])
+-        run_outbox(mod, st)
+-        self.assertEqual([d.get("content") for d in sent_texts(mod)],
+-                         ["pinned", "and this"])
++                         "item's seq, or the counter would go backwards")
+ 
+ 
+ class SiblingAnswered(unittest.TestCase):
+diff --git a/tests/ownerdm/test_replies_bound.py b/tests/ownerdm/test_replies_bound.py
+index 4e080a2..bfe47cc 100644
+--- a/tests/ownerdm/test_replies_bound.py
++++ b/tests/ownerdm/test_replies_bound.py
+@@ -166,23 +166,15 @@ class StillWorks(_B):
+                if d.get("content") == self.mod.STALE_PROMPT_DM]
+         self.assertEqual(len(dms), 2)                  # each owner, once
+         self.assertTrue(os.path.exists(self.mod.STALE_PROMPT_FILE))
+-        # A current-prompt worker re-drafts all five in trigger order:
+-        # the gate holds the last behind the still-open earlier ones,
+-        # so a single valid reply cannot jump them — it sends them all
+-        # in order, and the valid replies clear the marker.
+-        self.outbox(*[self.reply(m, "hi") for m in items])
+-        self.assertEqual(len(self.sends(CH)), 5)
++        self.outbox(self.reply(items[4], "hi"))         # current prompt
++        self.assertEqual(len(self.sends(CH)), 1)
+         self.assertFalse(os.path.exists(self.mod.STALE_PROMPT_FILE))
+ 
+     def test_reply_to_and_item_stay_on_the_items_own_messages(self):
+         """reply_to (and so reactions) must be the item's own message or
+         one of its fragments; an "item" naming a fragment settles its
+         trigger; a released hold is used up however it settles."""
+-        # o lives in CH2, not CH: the ordering gate is per-channel, and
+-        # an open earlier item in CH would hold trig's reply behind it
+-        # (this test is about reply_to binding, not ordering).
+-        o = self.queue(gmsg(U1, "<@bot> hello", mention=True, channel=CH2),
+-                       dm=False, guild=G1)
++        o = self.stranger_mention("<@bot> hello")
+         f1, f2 = gmsg(U1, "one", mention=True), gmsg(U1, "two")
+         trig = self.queue(gmsg(U1, "three"), dm=False, guild=G1,
+                           fragments=[f1, f2])
+diff --git a/tests/ownerdm/test_review_i.py b/tests/ownerdm/test_review_i.py
+index 5a6efcf..44fdef3 100644
+--- a/tests/ownerdm/test_review_i.py
++++ b/tests/ownerdm/test_review_i.py
+@@ -49,20 +49,9 @@ class StrangerRunAnswersOthersItems(_R):
+         # owner's own run can still answer it.
+         self.assertIn(own["id"], self.queued(), self.out)
+         self.assertIn(own["id"], self.items_file())
+-        # The ordering gate holds "hi" behind the owner's still-open
+-        # command: it stays in the outbox, unrefused, until the command
+-        # settles. (Before the gate it went out first, out of order.)
+-        with open(self.mod.OUTBOX_FILE) as f:
+-            held = json.load(f)
+-        self.assertEqual([d["item"] for d in held], [s["id"]])
+-        # The owner's own run answers the command; the held draft
+-        # follows in trigger order on the next pass.
+-        self.outbox(*(held + [self.reply(own, "Pinned.")]))
++        self.outbox(self.reply(own, "Pinned."))
+         self.assertEqual([x["content"] for x in self.sends(CH)],
+-                         ["Pinned."], self.out)
+-        self.process()
+-        self.assertEqual([x["content"] for x in self.sends(CH)],
+-                         ["Pinned.", "hi"], self.out)
++                         ["hi", "Pinned."], self.out)
+ 
+     def test_answers_the_owners_command_in_the_bots_name(self):
+         own = self.owner_cmd("<@bot> should I ban U1?")
+diff --git a/tests/watches/test_watches.py b/tests/watches/test_watches.py
+index 46a0a13..f43cfbe 100644
+--- a/tests/watches/test_watches.py
++++ b/tests/watches/test_watches.py
+@@ -282,16 +282,6 @@ class Robustness(Base):
+         self.outbox(self.reply(bad, [{"op": "add", "kind": "remind",
+                                       "after": 10 ** 400}]),
+                     self.reply(good, text="hello U2"))
+-        # The huge number is refused and set aside, not retried
+-        # forever, so the outbox itself is not wedged — but the gate
+-        # holds the good reply behind the still-open bad item until
+-        # it is answered, in trigger order (a repeatedly-poisoning
+-        # head stalls its channel; the watchdog surfaces it).
+-        self.assertEqual(len(self.rejected()), 1)
+-        self.assertIn("schedule", self.rejected()[0]["reason"])
+-        self.assertEqual(self.new_sends(), [])
+-        self.outbox(self.reply(bad, text="that far ahead is too far"),
+-                    self.reply(good, text="hello U2"))
+         self.assertIn("hello U2", [d["content"] for _, d in
+                                    self.new_sends()])
+ 
+diff --git a/worker-prompt.template.md b/worker-prompt.template.md
+index 869096e..9f8838d 100644
+--- a/worker-prompt.template.md
++++ b/worker-prompt.template.md
+@@ -25,8 +25,8 @@ the item itself.
+    same `channel_id` keep the order you were given.
+    You may be drafting in parallel with other runs in the same
+    channel: draft as if yours is the only reply — never hedge, wait,
+-   or try to coordinate. The monitor sends replies in trigger order,
+-   so yours lands after any earlier reply.
++   or try to coordinate. Replies go out when ready, each threaded to
++   the message it answers, so don't worry about ordering.
+ 2. Draft ONE outbox item per queue item:
+    `{"item": "<the item's message_id>", "channel_id": "<its
+    channel_id>", "seq": <its seq>, "channel_name": "...", "author":
+@@ -127,8 +127,8 @@ Being queued is not an order to speak.
+   the send came due — anything newer than `history` is still yours to
+   judge the same way. Another run may be drafting a reply to a nearby
+   message at the same time (see step 1): judge only your item from
+-  the `history` you were given — the monitor orders the replies and
+-  drops a draft superseded before sending.
++  the `history` you were given — the monitor drops a draft superseded
++  before sending.
+ - DMs (`kind: "dm"`) are private and always addressed to you: reply
+   1:1, no mention needed.
+ - Stay silent (a `silent` item) when a reply would be noise: people
