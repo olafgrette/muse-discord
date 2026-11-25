@@ -52,6 +52,16 @@
 #    when the asker retracted or corrected, or someone already
 #    answered. Tests in tests/monitorfixes/test_context_presend.py.
 #    Apply AFTER message-archive.patch (generated against that tree).
+#  - channel-and-person-scratchpads.patch (2026-11-25, Olaf's #4):
+#    one shared scratchpad per channel plus one per person per server
+#    (decisions, open questions, links back to source messages).
+#    The worker proposes add/pin/resolve in its outbox item; the
+#    monitor validates scope, caps and privacy and stores them once
+#    the reply settles. Unpinned entries expire after 7 days; pinned
+#    entries never expire; DMs never get a scratchpad. Tests in
+#    tests/monitorfixes/test_scratchpads.py.
+#    Apply AFTER context-and-presend-recheck.patch (generated against
+#    that tree).
 #
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
@@ -114,6 +124,10 @@ check_patch "message-archive.patch" \
 
 check_patch "context-and-presend-recheck.patch" \
   "CONTEXT_TOKEN_BUDGET" \
+  "$DIR/monitor.py"
+
+check_patch "channel-and-person-scratchpads.patch" \
+  "SCRATCHPAD_TTL_SECS" \
   "$DIR/monitor.py"
 
 if [ "$CHECK_ONLY" = "1" ]; then

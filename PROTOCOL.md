@@ -100,6 +100,7 @@ an item no longer in the queue is refused. Item fields:
 | `unviewable` | Attachments that could not be made viewable |
 | `history` | Context before the trigger: the parent chain first (marked `"parent": true`), then recent turns inside a ~2k-token budget (estimated at 4 chars/token), preferring the people in this conversation. Text is full where the archive has it, fence-safe capped at 1500 chars per message, else the stored 300-character clip: `[{id, author, author_id, bot, webhook?, display?, reply_to?, parent?, text, ts}]` |
 | `history_tokens` | Estimated tokens in `history` (the ~2k budget; the parent chain may push a little past it, never the fill) |
+| `scratchpad` | The channel's shared notes plus the participating persons' notes in this guild, privacy-filtered by this channel's `privacy.memory` level; DMs carry `{"channel": [], "people": []}`: `{"channel": [{id, text, kind, sources, author, author_id, created, expires, pinned}], "people": [{person_id, name, entries: [...]}]}` (Scratchpads) |
 | `may_generate` | Generation permission (Generation) |
 | `owner_command` | True only when stamped from an owner's verified id (Owner commands) |
 | `burst`, `burst_fragments` | A coalesced burst: `[{message_id, content, timestamp}]` |
@@ -140,6 +141,7 @@ anything appended meanwhile. Fields:
 | `schedule` | Reminders and watches to add or cancel (The schedule action) |
 | `proactive` | `"opt-out"` or `"opt-in"` ("Stop messaging me") |
 | `remember` | Facts for the Muse's memory, owner DMs only (Owner memory) |
+| `scratchpad` | Scratchpad changes to store once the reply settles: `{"add": [{scope, text, kind, sources, person_id?}], "pin": [{scope, id, person_id?}], "resolve": [{scope, id, person_id?}]}`; server channels only, refused writes are logged (Scratchpads) |
 
 **Validation.** Each outbox item passes these checks in order; the
 first that fails decides:
@@ -343,6 +345,42 @@ memory, so the Muse knows it in its other chats:
   leave out) is dropped. At most 20 facts a UTC day; one DM's facts
   are saved once, however often the reply is resent.
 - `memory.save_dms: off` skips it (the reply still goes out).
+
+### Scratchpads
+
+A channel's shared working notes, plus one per person per server —
+decisions, open questions, links back to the source messages — kept
+in `state.json` under `scratchpads` (`channels` keyed by channel id,
+`people` keyed by `guild id:user id`), so the worker has continuity
+when it returns tomorrow without turning everyone's chatter into
+permanent memory. Unpinned entries expire after 7 days; pinned ones
+do not. At most 20 entries per scratchpad (oldest unpinned goes
+first), 300 scratchpads in all, 5 ops of each kind per outbox item.
+
+- The worker proposes changes in the reply's `scratchpad`
+  (`{"add": [...], "pin": [...], "resolve": [...]}`); the monitor
+  validates them and stores them once the reply is sent (or settled
+  as silent). A draft dropped before sending stores nothing.
+- An add is one short line (at most 300 characters) with a `kind`
+  (`decision`, `open-question`, `note`) and at least one `sources`
+  message id from the channel's own conversation. A pin names an
+  entry id (pinned entries never expire); a resolve removes an
+  open question that has been answered.
+- Only in server channels, only the item's own channel, only people
+  in that conversation. DMs never get a scratchpad and DM content
+  never reaches one: writes only answer guild-channel items, and
+  every source id must be a message in that channel's recorded
+  history or its archive. A refused write is printed and remembered
+  in `state.json` (`scratchpad_refusals`, last 50); the reply still
+  goes out.
+- A queue item carries `scratchpad`: the channel's live entries
+  (at most 10) plus, per participating person, their entries in this
+  guild (at most 5 each, 15 in all). Person entries are filtered at
+  read time by the channel's `privacy.memory` level: `everything`
+  shows all, `friends` / `public-only` withhold anything that looks
+  like health, relationship, money or calendar content, `nothing`
+  shows no person entries. A person's entries never leave their
+  guild.
 
 ### Owner commands
 

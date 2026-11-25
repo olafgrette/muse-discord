@@ -1248,6 +1248,8 @@ def load_state():
     state.setdefault("replied_to", [])
     state.setdefault("rate", {"day": "", "day_count": 0, "users": {}})
     state.setdefault("history", {})
+    state.setdefault("scratchpads", {"channels": {}, "people": {}})
+    prune_scratchpads(state)
     # Leftovers from the removed burst breaker.
     for key in ("breaker", "owner_triggers", "trigger_texts"):
         state.pop(key, None)
@@ -3491,6 +3493,434 @@ def save_facts(state, item, t):
     done[t] = int(time.time())
     _keep_last(done, 300)
     state["remembered_day"] = {"day": today, "n": n + len(lines)}
+
+
+# ---------------------------------------------------------------------------
+# Scratchpads (#4): a channel's shared working notes, plus one per
+# person per server — decisions, open questions, and links back to the
+# source messages, so the worker has continuity when it returns
+# tomorrow without turning everyone's chatter into permanent memory.
+# The worker proposes changes in its outbox item ("scratchpad": add /
+# pin / resolve); the monitor validates scope, caps and privacy, and
+# stores them once the reply settles — the same shape as remember,
+# but scoped to a channel or a person instead of the owner's memory.
+# Unpinned entries expire after SCRATCHPAD_TTL_SECS; pinned ones do
+# not. DMs never get a scratchpad, and DM content never reaches one:
+# writes only answer guild-channel items, and every source id must be
+# a message in that channel's recorded history (or its archive).
+# ---------------------------------------------------------------------------
+SCRATCHPAD_TTL_SECS = 7 * 24 * 3600      # unpinned entries live a week
+SCRATCHPAD_TEXT_MAX = 300                # one short line, like a fact
+SCRATCHPAD_SOURCES_MAX = 3               # source message ids per entry
+SCRATCHPAD_PER_PAD = 20                  # entries stored per scratchpad
+SCRATCHPAD_PER_ITEM = 5                  # ops of each kind per outbox item
+SCRATCHPAD_MAX_PADS = 300                # scratchpads kept in state.json
+SCRATCHPAD_REFUSALS_MAX = 50             # refused writes remembered
+SCRATCHPAD_ATTACH_CHANNEL = 10           # channel entries handed to a run
+SCRATCHPAD_ATTACH_PERSON = 5             # entries per person handed to a run
+SCRATCHPAD_ATTACH_TOTAL = 15             # entries handed to a run, all told
+SCRATCHPAD_KINDS = ("decision", "open-question", "note")
+
+# What a person-scratchpad entry must not look like, to be surfaced
+# under friends or public-only: health, relationships, money, or a
+# schedule. Content only — who wrote it never matters.
+_SENSITIVE_RES = (
+    re.compile(r"\b(health|healthy|sick|ill|illness|disease|diagnos\w*|"
+               r"doctor|hospital|clinic|therap\w*|counsel\w*|medication|"
+               r"prescription|pill|dose|dosage|cancer|tumor|surgery|"
+               r"injury|injured|pain|ache|fever|anxiet\w*|depress\w*|"
+               r"insomnia|diabetes|asthma|allerg\w*|pregnan\w*)\b", re.I),
+    re.compile(r"\b(wife|husband|girlfriend|boyfriend|fianc\w+|married|"
+               r"marriage|divorce\w*|dating|breakup|broke up|wedding|"
+               r"engaged|relationship|ex-boyfriend|ex-girlfriend)\b",
+               re.I),
+    re.compile(r"\b(salary|income|paycheck|pay check|bank account|"
+               r"mortgage|debt|loan|credit card|debit card|savings|"
+               r"net worth|bonus|rent|landlord|venmo|zelle|owes|owed|"
+               r"invoice|billing)\b|\$\s?\d", re.I),
+    re.compile(r"\b(appointment|meeting|deadline|scheduled|schedule|"
+               r"calendar|available on|meet at|call at|tomorrow|"
+               r"next week|next month)\b|"
+               r"\b(monday|tuesday|wednesday|thursday|friday|saturday|"
+               r"sunday)\b|\b\d{1,2}(:\d{2})?\s*(am|pm)\b", re.I),
+)
+
+
+def sensitive_class_in(text):
+    """True when the text looks like health, relationship, money or
+    calendar content about a person: never surfaced from a person
+    scratchpad under friends or public-only, however the entry is
+    worded. Heuristic and fail-closed — a false positive withholds an
+    entry; the same note in the channel scratchpad still surfaces,
+    since that pad is the channel's own shared notes."""
+    return any(rx.search(text or "") for rx in _SENSITIVE_RES)
+
+
+def _scratchpad_entry_id(scope_key, text, sources, created):
+    """A short stable id for an entry, so the worker can pin or
+    resolve it by the id it was handed in the queue item."""
+    raw = "\0".join([scope_key, text, ",".join(sources),
+                     "%.6f" % created])
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _live_entries(pad, now):
+    """A pad's entries that have not expired, oldest-first: pinned
+    entries never expire; unpinned ones die at their expiry."""
+    out = []
+    for e in (pad or {}).get("entries") or []:
+        if not isinstance(e, dict) or not e.get("text"):
+            continue
+        if not e.get("pinned") and e.get("expires") is not None \
+                and e["expires"] <= now:
+            continue
+        out.append(e)
+    out.sort(key=lambda e: e.get("created") or 0)
+    return out
+
+
+def _attachable_entries(entries, limit):
+    """Entries handed to a run: pinned first (the durable ones), then
+    the newest unpinned, up to limit; presented oldest-first."""
+    pinned = [e for e in entries if e.get("pinned")]
+    rest = [e for e in entries if not e.get("pinned")]
+    picked = pinned[:limit]
+    if limit > len(picked):
+        picked += rest[-(limit - len(picked)):]
+    picked.sort(key=lambda e: e.get("created") or 0)
+    return picked
+
+
+def prune_scratchpads(state, now=None):
+    """Drop expired entries, empty pads, and the oldest-touched pads
+    past SCRATCHPAD_MAX_PADS, so state.json never grows without
+    bound. Never raises."""
+    try:
+        now = time.time() if now is None else now
+        pads = state.get("scratchpads") or {}
+        for section in ("channels", "people"):
+            store = pads.get(section) or {}
+            for key in list(store):
+                pad = store.get(key) or {}
+                live = _live_entries(pad, now)
+                if not live:
+                    del store[key]
+                elif len(live) != len(pad.get("entries") or []):
+                    pad["entries"] = live
+        total = sum(len(pads.get(s) or {})
+                    for s in ("channels", "people"))
+        if total > SCRATCHPAD_MAX_PADS:
+            ranked = []
+            for section in ("channels", "people"):
+                for key, pad in (pads.get(section) or {}).items():
+                    ranked.append((pad.get("touched") or 0, section, key))
+            ranked.sort()
+            for _, section, key in ranked[:total - SCRATCHPAD_MAX_PADS]:
+                del pads[section][key]
+        state["scratchpads"] = pads
+    except Exception as e:   # never break state handling
+        print(f"Could not prune scratchpads: {e}", flush=True)
+
+
+def scratchpad_for_conversation(state, channel_id, guild_id, dm,
+                                participant_ids, memory_level):
+    """The scratchpad entries a queue item carries: the channel's own
+    live entries, plus — for each person in this conversation — their
+    entries in this guild, filtered by the channel's privacy.memory
+    level (everything: all; friends/public-only: nothing that looks
+    like health, relationship, money or calendar; nothing: no person
+    entries). DMs carry none. A person's entries never leave their
+    guild, and never reach a channel they are not part of."""
+    out = {"channel": [], "people": []}
+    if dm:
+        return out
+    now = time.time()
+    pads = state.get("scratchpads") or {}
+    chan = (pads.get("channels") or {}).get(str(channel_id)) or {}
+    out["channel"] = _attachable_entries(
+        _live_entries(chan, now), SCRATCHPAD_ATTACH_CHANNEL)
+    if memory_level == "nothing" or not guild_id:
+        return out
+    people = pads.get("people") or {}
+    total = len(out["channel"])
+    for pid in participant_ids or []:
+        if not pid or str(pid) == BOT_ID \
+                or total >= SCRATCHPAD_ATTACH_TOTAL:
+            continue
+        pad = people.get(f"{guild_id}:{pid}")
+        if not pad:
+            continue
+        entries = _live_entries(pad, now)
+        if memory_level in ("friends", "public-only"):
+            entries = [e for e in entries
+                       if not sensitive_class_in(e.get("text") or "")]
+        picked = _attachable_entries(entries, SCRATCHPAD_ATTACH_PERSON)
+        if picked:
+            out["people"].append({
+                "person_id": str(pid),
+                "name": pad.get("name") or "?",
+                "entries": picked})
+            total += len(picked)
+    return out
+
+
+def _record_scratchpad_refusal(state, channel_id, reason):
+    """A refused scratchpad write, logged and remembered (bounded):
+    never silently applied, never silently dropped without a trace."""
+    print(f"Not applying a scratchpad write in {channel_id}: {reason}",
+          flush=True)
+    recs = state.setdefault("scratchpad_refusals", [])
+    recs.append({"ts": int(time.time()), "channel_id": str(channel_id),
+                 "reason": reason})
+    del recs[:-SCRATCHPAD_REFUSALS_MAX]
+
+
+def scratchpad_check(state, item, qid, index):
+    """(ops, refusals): the scratchpad ops in an outbox item, validated
+    and ready to apply once the reply settles, and the reasons any
+    proposed op was refused. A refusal drops only that op — the reply
+    still goes out. Nothing here writes state beyond the refusal log.
+    Ops are refused when the item answers no open queue item, is a DM,
+    fire or standalone, names a channel or person outside its own
+    scope, exceeds a cap, cites a source that is not a message in this
+    channel, or carries a secret."""
+    ops, refusals = [], []
+
+    def refuse(reason):
+        refusals.append(reason)
+
+    sp = item.get("scratchpad")
+    if not sp:
+        return ops, refusals
+    channel_id = str(item.get("channel_id") or "")
+    if not isinstance(sp, dict):
+        refuse("scratchpad: not an object")
+        for reason in refusals:
+            _record_scratchpad_refusal(state, channel_id, reason)
+        return ops, refusals
+    t = trigger_of(state, qid, index["frags"]) if qid else None
+    meta = (state.get("item_meta") or {}).get(t) if t else None
+    if not t or not isinstance(meta, dict):
+        refuse("scratchpad: answers no open queue item")
+        for reason in refusals:
+            _record_scratchpad_refusal(state, channel_id, reason)
+        return ops, refusals
+    if meta.get("dm") or item.get("kind") == "dm":
+        refuse("scratchpad: not in DMs")
+        for reason in refusals:
+            _record_scratchpad_refusal(state, channel_id, reason)
+        return ops, refusals
+    if str(meta.get("channel_id") or "") != channel_id:
+        refuse("scratchpad: outside its own channel")
+        for reason in refusals:
+            _record_scratchpad_refusal(state, channel_id, reason)
+        return ops, refusals
+    guild_id = meta.get("guild_id")
+    now = time.time()
+    chan_hist = (state.get("history") or {}).get(channel_id, [])
+    hist_ids = {str(h["id"]) for h in chan_hist}
+    by_id = {str(h["id"]): h for h in chan_hist}
+    # Participants of this conversation (the queue item's own list,
+    # else the authors of the channel's recorded history): a person
+    # entry may only name one of them.
+    qitem = next((q for q in load_queue()
+                  if isinstance(q, dict)
+                  and str(q.get("message_id")) == str(t)), None)
+    parts, names = set(), {}
+    if qitem and isinstance(qitem.get("participants"), list):
+        for p in qitem["participants"]:
+            if isinstance(p, dict) and p.get("id"):
+                parts.add(str(p["id"]))
+                names[str(p["id"])] = p.get("display") or p.get("name")
+    parts |= {str(h.get("author_id")) for h in chan_hist
+              if h.get("author_id")}
+    if meta.get("author_id"):
+        parts.add(str(meta["author_id"]))
+    parts.discard(BOT_ID)
+    # Sources the worker cites must be messages in this channel: its
+    # recorded history, or the archive's tail for it. A DM message id
+    # can be in neither, so DM content never reaches a guild pad.
+    cited = set()
+    for oplist in (sp.get("add") or [],):
+        if isinstance(oplist, list):
+            for op in oplist:
+                if isinstance(op, dict):
+                    for s in op.get("sources") or []:
+                        cited.add(str(s))
+    known_sources = hist_ids | set(archive_texts(
+        channel_id, cited - hist_ids)) if cited - hist_ids \
+        else hist_ids
+
+    def pad_for(scope, person_id):
+        pads = state.get("scratchpads") or {}
+        if scope == "channel":
+            return (pads.get("channels") or {}).get(channel_id) or {}
+        return (pads.get("people") or {}).get(
+            f"{guild_id}:{person_id}") or {}
+
+    def check_person(person_id):
+        """A person op's target, or the refusal reason (None: ok)."""
+        if not person_id or str(person_id) == BOT_ID:
+            return "scratchpad: a person entry needs a person"
+        if not guild_id:
+            return "scratchpad: unknown guild for a person entry"
+        if str(person_id) not in parts:
+            return ("scratchpad: that person is not in this "
+                    "conversation")
+        return None
+
+    for kind_name in ("add", "pin", "resolve"):
+        oplist = sp.get(kind_name) or []
+        if not isinstance(oplist, list):
+            refuse(f"scratchpad: {kind_name} must be a list")
+            continue
+        if len(oplist) > SCRATCHPAD_PER_ITEM:
+            refuse(f"scratchpad: too many {kind_name} ops "
+                   f"(max {SCRATCHPAD_PER_ITEM})")
+            oplist = oplist[:SCRATCHPAD_PER_ITEM]
+        for op in oplist:
+            if not isinstance(op, dict):
+                refuse(f"scratchpad: {kind_name} op is not an object")
+                continue
+            scope = op.get("scope") or "channel"
+            if scope not in ("channel", "person"):
+                refuse(f"scratchpad: unknown scope {scope!r}")
+                continue
+            person_id = None
+            if scope == "person":
+                bad = check_person(op.get("person_id"))
+                if bad:
+                    refuse(bad)
+                    continue
+                person_id = str(op["person_id"])
+            elif op.get("channel_id") \
+                    and str(op["channel_id"]) != channel_id:
+                refuse("scratchpad: channel entry for another channel")
+                continue
+            if kind_name == "add":
+                text = " ".join(str(op.get("text") or "").split())
+                if not text:
+                    refuse("scratchpad: empty text")
+                    continue
+                text = text[:SCRATCHPAD_TEXT_MAX]
+                kind = op.get("kind") or "note"
+                if kind not in SCRATCHPAD_KINDS:
+                    kind = "note"
+                sources = [str(s) for s in (op.get("sources") or [])
+                           [:SCRATCHPAD_SOURCES_MAX]]
+                if not sources:
+                    refuse("scratchpad: an entry needs a source message")
+                    continue
+                bad_sources = [s for s in sources
+                               if s not in known_sources]
+                if bad_sources:
+                    refuse("scratchpad: source "
+                           f"{bad_sources[0]} is not a message in this "
+                           "channel")
+                    continue
+                if secret_in(text):
+                    refuse("scratchpad: entry looks like a secret")
+                    continue
+                live = _live_entries(pad_for(scope, person_id), now)
+                if any(e.get("text") == text
+                       and sorted(e.get("sources") or [])
+                       == sorted(sources) for e in live):
+                    refuse("scratchpad: duplicate of an entry already "
+                           "kept")
+                    continue
+                if len(live) >= SCRATCHPAD_PER_PAD and all(
+                        e.get("pinned") for e in live):
+                    refuse("scratchpad: pad is full of pinned entries")
+                    continue
+                first = by_id.get(sources[0]) or {}
+                ops.append({"op": "add", "scope": scope,
+                            "person_id": person_id,
+                            "name": names.get(person_id or ""),
+                            "text": text, "kind": kind,
+                            "sources": sources,
+                            "author": first.get("author") or "?",
+                            "author_id": first.get("author_id"),
+                            "channel_id": channel_id,
+                            "guild_id": guild_id})
+                continue
+            # pin / resolve: the entry must exist in the named pad.
+            eid = str(op.get("id") or "")
+            if not eid:
+                refuse(f"scratchpad: {kind_name} op needs an entry id")
+                continue
+            live = _live_entries(pad_for(scope, person_id), now)
+            entry = next((e for e in live if e.get("id") == eid), None)
+            if not entry:
+                refuse(f"scratchpad: no such entry to {kind_name}: {eid}")
+                continue
+            if kind_name == "resolve" \
+                    and entry.get("kind") != "open-question":
+                refuse("scratchpad: only an open question can be "
+                       "resolved")
+                continue
+            ops.append({"op": kind_name, "scope": scope,
+                        "person_id": person_id, "id": eid,
+                        "channel_id": channel_id, "guild_id": guild_id})
+    for reason in refusals:
+        _record_scratchpad_refusal(state, channel_id, reason)
+    return ops, refusals
+
+
+def scratchpad_apply(state, item, ops):
+    """Store validated scratchpad ops (from scratchpad_check) once the
+    reply settles. Never raises: a failure here must never break the
+    send path that just settled."""
+    if not ops:
+        return
+    try:
+        now = time.time()
+        pads = state.setdefault("scratchpads", {"channels": {}, "people": {}})
+        for op in ops:
+            scope = op["scope"]
+            if scope == "channel":
+                key = op["channel_id"]
+                store = pads.setdefault("channels", {})
+            else:
+                key = f"{op['guild_id']}:{op['person_id']}"
+                store = pads.setdefault("people", {})
+            pad = store.setdefault(key, {"entries": [], "touched": now})
+            if op["op"] == "add":
+                pad["entries"] = _live_entries(pad, now)
+                if len(pad["entries"]) >= SCRATCHPAD_PER_PAD:
+                    # Oldest unpinned goes first (the check refused
+                    # only when every entry is pinned).
+                    unpinned = [e for e in pad["entries"]
+                                if not e.get("pinned")]
+                    if unpinned:
+                        pad["entries"].remove(unpinned[0])
+                    else:
+                        continue
+                entry = {
+                    "id": _scratchpad_entry_id(
+                        key, op["text"], op["sources"], now),
+                    "text": op["text"], "kind": op["kind"],
+                    "sources": list(op["sources"]),
+                    "author": op.get("author") or "?",
+                    "author_id": op.get("author_id"),
+                    "created": now,
+                    "expires": now + SCRATCHPAD_TTL_SECS,
+                    "pinned": False,
+                }
+                pad["entries"].append(entry)
+                if scope == "person" and op.get("name"):
+                    pad["name"] = op["name"]
+            elif op["op"] == "pin":
+                for e in pad.get("entries") or []:
+                    if e.get("id") == op["id"]:
+                        e["pinned"] = True
+                        e["expires"] = None
+            elif op["op"] == "resolve":
+                pad["entries"] = [e for e in pad.get("entries") or []
+                                  if e.get("id") != op["id"]]
+            pad["touched"] = now
+        prune_scratchpads(state, now)
+    except Exception as e:
+        print(f"Could not apply scratchpad ops: {e}", flush=True)
 
 
 def _queued_owner_dm(state, q):
@@ -6152,6 +6582,16 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         archive=archive_texts(msg["channel_id"],
                               {str(h["id"]) for h in chan_hist}))
 
+    # 4b. Scratchpads: this channel's shared notes, plus each person
+    #     in this conversation's notes in this guild, filtered by this
+    #     channel's privacy.memory level. DMs carry none: private DM
+    #     content never reaches a guild scope.
+    participants = conversation_participants(chan_hist, msg, reply_ctx)
+    scratchpad = scratchpad_for_conversation(
+        state, msg["channel_id"],
+        guild_id or scope.guild_id, dm,
+        [p["id"] for p in participants], here["privacy.memory"])
+
     # 5. Generation permission (media.*) and plugin gates. may_generate
     #    is permission, not a decision: the worker judges whether
     #    generation is wanted. Queue time records it, plus the single-use
@@ -6205,6 +6645,9 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         # cap; the parent chain may push a little past it, never the
         # fill). The worker can see how much context it was handed.
         "history_tokens": history_tokens,
+        # The channel's shared notes plus the participating persons'
+        # notes in this guild (privacy-filtered); DMs carry none.
+        "scratchpad": scratchpad,
         "may_generate": may_generate,
         "owner_command": owner_command,
         "burst": len(fragments) > 0,
@@ -6217,8 +6660,7 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         # bot messages (this one included) since a human last spoke.
         "from_bot": from_bot,
         "bot_turns": bot_turns,
-        "participants": conversation_participants(chan_hist, msg,
-                                                  reply_ctx),
+        "participants": participants,
         # When the monitor queued it: the typing cap and the latency log
         # measure from here.
         "queued_at": note_queued(state, msg["id"]),
@@ -7022,6 +7464,11 @@ def process_outbox(state):
                 typing_clear(typing_keys)
                 settled.append(item)
             continue
+        # Scratchpad writes the worker proposed: validated here, stored
+        # only once the reply settles (next to save_facts below). A
+        # refused op drops only that op — the reply still goes out.
+        scratchpad_ops, _scratchpad_refusals = scratchpad_check(
+            state, item, qid, index)
         # Clamped to Discord's per-message limit AFTER every rewrite: the
         # @everyone neutralization and link_mentions both lengthen text
         # normalize_parts already trimmed, and a part over the limit
@@ -7045,6 +7492,7 @@ def process_outbox(state):
                     replied=True)
             if not sched:
                 save_facts(state, item, memory_of)
+                scratchpad_apply(state, item, scratchpad_ops)
             typing_clear(typing_keys)
             settled.append(item)
             continue
@@ -7128,6 +7576,7 @@ def process_outbox(state):
                 _settle(state, item, "replied", replied=True)
                 if not sched:
                     save_facts(state, item, memory_of)
+                    scratchpad_apply(state, item, scratchpad_ops)
             meta = state.get("item_meta", {}).get(qid) if qid else None
             if parts and meta and not meta.get("bot") \
                     and not meta.get("dm") \
