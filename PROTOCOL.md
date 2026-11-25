@@ -98,13 +98,14 @@ an item no longer in the queue is refused. Item fields:
 | `media` | Viewable media, downloaded: `[{path, content_type, source}]`; video and GIFs as sampled frames (`source` starts with `video-frame:`) |
 | `documents` | Extracted attachment text: `[{name, content_type, text}]` (truncated) |
 | `unviewable` | Attachments that could not be made viewable |
-| `history` | Up to 8 channel messages before the trigger: `[{id, author, author_id, bot, webhook?, display?, text, ts}]`, text cut to 300 characters |
+| `history` | Context before the trigger: the parent chain first (marked `"parent": true`), then recent turns inside a ~2k-token budget (estimated at 4 chars/token), preferring the people in this conversation. Text is full where the archive has it, fence-safe capped at 1500 chars per message, else the stored 300-character clip: `[{id, author, author_id, bot, webhook?, display?, reply_to?, parent?, text, ts}]` |
+| `history_tokens` | Estimated tokens in `history` (the ~2k budget; the parent chain may push a little past it, never the fill) |
 | `may_generate` | Generation permission (Generation) |
 | `owner_command` | True only when stamped from an owner's verified id (Owner commands) |
 | `burst`, `burst_fragments` | A coalesced burst: `[{message_id, content, timestamp}]` |
-| `reply_to` | The message the trigger replied to: `{author, author_id, content, is_bot}`, else null |
+| `reply_to` | The message the trigger replied to: `{id, author, author_id, content, is_bot}`, else null |
 | `from_bot` | The author is another bot (allowed by `who.bots: when-addressed`) |
-| `bot_turns` | Bot messages in a row in the channel (last 12), up to the trigger, since a human spoke (0 for humans) |
+| `bot_turns` | Bot messages in a row in the channel (last 24), up to the trigger, since a human spoke (0 for humans) |
 | `participants` | `[{name, display?, id, bot, you?}]`; address them as `<@id>` |
 | `queued_at` | Epoch seconds: typing stops 3 minutes after it; latency is measured from it |
 | `follow_up` | Only the follow-up window queued it (Follow-ups) |
@@ -158,6 +159,9 @@ first that fails decides:
 5. **Dedup**: a message already answered (`replied_to`) is never
    answered twice (settled as `replied`, `duplicate suppressed`), so
    overlapping workers never double-post.
+6. **Pre-send recheck** (Sending): a draft superseded by what arrived
+   while it was drafted is settled `skipped`, not refused — its queue
+   item closes, and the newer message is answered on its own.
 
 A failing item is set aside unsent in
 `reply_outbox.rejected.json` (the last 100, with the reason, nonces
@@ -176,6 +180,16 @@ may be mid-write), then moved to the rejected file whole.
 - **Length**: the last part is trimmed (or dropped) toward
   `engine.max_reply_chars` in all, and each part is clamped to
   Discord's 2000 characters after every rewrite.
+- **Pre-send recheck**: just before a drafted reply goes out, the
+  monitor re-reads the channel's recorded history since the trigger.
+  The asker retracting ("nvm", "figured it out") or correcting the
+  premise ("wait, I meant the other one", "actually ..."), or someone
+  answering the question already (a reply under the trigger), drops
+  the draft: settled `skipped` ("superseded: ..."), so the
+  reconciliation sweep never resurrects it, and the newer message is
+  answered on its own. Unrelated chatter matches nothing and never
+  delays a send. Fires and standalone posts answer nothing, so they
+  skip the check.
 - **No duplicates**: every part carries a nonce derived from the reply,
   with Discord's `enforce_nonce`, so a retry after an ambiguous failure
   returns the existing message. Failed sends retry with growing gaps

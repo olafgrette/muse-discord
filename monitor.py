@@ -91,7 +91,7 @@ OUTBOX_REJECTED_FILE = os.path.join(BASE_DIR, "reply_outbox.rejected.json")
 MEDIA_DIR = os.path.join(BASE_DIR, "media")
 # Local archive of every message the monitor ingests, one JSON line each
 # (id, channel_id, author, author_id, bot, full text, ts). The rolling
-# state.json history keeps only 12 messages per channel, so a daily
+# state.json history keeps only 24 messages per channel, so a daily
 # memory fold over the day's traffic needs a durable source; this file
 # is it. Local-only, read by Olaf's own agent for his memory — never
 # sent anywhere. Pruned to 90 days by the daily discord-memory-fold job.
@@ -475,9 +475,21 @@ DISCORD_MAX_BYTES = 8 * 1024 * 1024  # unboosted server upload cap
 # Conversation history: rolling window of recent messages kept per
 # channel/DM so the reply worker drafts with context. Stored in state.json,
 # attached to queue items (minus the triggering message itself).
-HISTORY_PER_CHANNEL = 12
+# The window (24) is the working set build_context() draws from; the
+# durable source is message-archive.jsonl, which keeps full text.
+HISTORY_PER_CHANNEL = 24
 HISTORY_TEXT_CHARS = 300
 HISTORY_ATTACHED = 8
+
+# Context attached to a queue item (build_context): roughly 2k tokens,
+# estimated honestly at ~4 characters per token, filled newest-first
+# and preferring the people in this conversation. A single message may
+# contribute at most CONTEXT_MAX_MSG_CHARS, fence-safe (see
+# fence_safe_text): a message that would be cut mid-code-block is
+# dropped, or kept only up to the fence, never chopped.
+CONTEXT_TOKEN_BUDGET = 2000
+CONTEXT_TOKEN_CHARS = 4
+CONTEXT_MAX_MSG_CHARS = 1500
 
 # Channels and guilds are discovered live at startup and refreshed
 # periodically: every channel/thread the bot can read, across every
@@ -4175,6 +4187,7 @@ def get_reply_context(msg):
         return None
     author = _who(rm)
     return {
+        "id": ref_id,
         "author": author.get("username", "?"),
         "author_id": author.get("id"),
         "content": (rm.get("content") or "")[:500],
@@ -5446,6 +5459,13 @@ def record_history(state, channel_id, messages):
             "text": text or "[shared media]",
             "ts": m.get("timestamp"),
         }
+        # Whose message this one replied to (Discord reply), when it
+        # did: the parent chain build_context() walks, and the
+        # pre-send recheck's already-answered test, both read it from
+        # stored history — never a live fetch.
+        ref = (m.get("message_reference") or {}).get("message_id")
+        if ref:
+            entry["reply_to"] = ref
         # The name people see (server nickname or global display name),
         # when it differs from the username: what someone typing "@Name"
         # by hand is most likely to use.
@@ -5462,6 +5482,173 @@ def record_history(state, channel_id, messages):
     # and an old one re-added must not land after newer ones.
     hist.sort(key=lambda h: int(h["id"]))
     state["history"][channel_id] = hist[-HISTORY_PER_CHANNEL:]
+
+
+def estimate_tokens(text):
+    """Rough token count for the context budget: ~4 characters per
+    token. An estimate, honestly labelled — used only to size what the
+    worker is handed, never billed or quoted anywhere."""
+    return max(1, -(-len(text or "") // CONTEXT_TOKEN_CHARS))
+
+
+def fence_safe_text(text, cap):
+    """Cap text at cap characters without ever splitting a ``` code
+    block: the full text when it fits; else the largest prefix that
+    ends cleanly. A cut landing inside a fenced block is backed up to
+    just before that block's opening fence (the tail beyond the fence
+    is dropped); when even that leaves a stub, None — the message is
+    dropped from context rather than chopped. A cut outside any block
+    lands on the last newline. Text already short enough is returned
+    as-is, even with an unclosed fence of the author's own making."""
+    if len(text) <= cap:
+        return text
+    head = text[:cap]
+    fences = [m.start() for m in re.finditer("```", head)]
+    if len(fences) % 2 == 0:
+        cut = head.rfind("\n")
+        return head[:cut] if cut > cap // 2 else head
+    opening = fences[-1]
+    kept = head[:opening].rstrip()
+    return kept if kept else None
+
+
+def archive_texts(channel_id, wanted_ids):
+    """Full text for wanted message ids in this channel, from the tail
+    of message-archive.jsonl (the durable source; the rolling history
+    in state.json keeps only the first 300 characters). Bounded: at
+    most the last 128 KiB are read. Best-effort — {} when the file is
+    missing, unreadable or a line is malformed; callers fall back to
+    the clipped stored text."""
+    if not wanted_ids:
+        return {}
+    try:
+        size = os.path.getsize(MESSAGE_ARCHIVE_FILE)
+    except OSError:
+        return {}
+    found = {}
+    try:
+        with open(MESSAGE_ARCHIVE_FILE, encoding="utf-8") as f:
+            if size > 128 * 1024:
+                f.seek(size - 128 * 1024)
+                f.readline()  # skip the partial first line
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("id") in wanted_ids \
+                        and rec.get("channel_id") == channel_id:
+                    found[rec["id"]] = rec.get("text") or ""
+                    if len(found) == len(wanted_ids):
+                        break
+    except OSError:
+        return {}
+    return found
+
+
+def resolve_parent_chain(chan_hist, reply_ctx):
+    """The trigger's reply chain, oldest-first, at most two parents:
+    the message the trigger replied to (reply_ctx, whose content is
+    the 500-character clip get_reply_context kept) and that message's
+    own parent, resolved from the stored history entries' reply_to.
+    Each entry is a history-shaped dict; the direct parent carries the
+    clipped reply_ctx text unless the archive has its full text (the
+    caller hydrates it). Entries already in chan_hist are reused
+    (their stored text); a parent missing from stored history is
+    still returned from reply_ctx alone, and the chain stops there —
+    no live fetch. [] when the trigger is not a reply."""
+    if not reply_ctx or not reply_ctx.get("id"):
+        return []
+    by_id = {str(h["id"]): h for h in chan_hist}
+    parent_id = str(reply_ctx["id"])
+    chain = []
+    if parent_id in by_id:
+        chain.append(dict(by_id[parent_id]))
+    else:
+        chain.append({
+            "id": parent_id,
+            "author": reply_ctx.get("author", "?"),
+            "author_id": reply_ctx.get("author_id"),
+            "bot": bool(reply_ctx.get("is_bot")),
+            "text": reply_ctx.get("content") or "",
+            "ts": None,
+        })
+    grand_id = (by_id.get(parent_id) or {}).get("reply_to")
+    if grand_id and str(grand_id) in by_id:
+        chain.insert(0, dict(by_id[str(grand_id)]))
+    return chain
+
+
+def build_context(chan_hist, trigger_msg, reply_ctx, burst_ids,
+                  archive=None):
+    """What a queue item carries as "history": the trigger's parent
+    chain first (always, oldest-first, marked "parent": true), then
+    recent turns filled newest-first inside a ~2k-token budget,
+    preferring turns from the people in this conversation — the
+    trigger's author and the parent-chain authors — then everyone
+    else. Threads are their own channels upstream, so nothing here
+    crosses one. Entries carry full text where the archive has it
+    (fence-safe capped), else the stored 300-character clip. The
+    burst itself is excluded. Returns (entries, estimated_tokens);
+    the chain is never dropped for budget, the fill is."""
+    burst_ids = {str(i) for i in (burst_ids or ())}
+    chain = resolve_parent_chain(chan_hist, reply_ctx)
+    chain_ids = {str(c["id"]) for c in chain}
+    full = dict(archive or {})
+
+    def hydrated(entry):
+        """A copy of entry with full (fence-safe) text when the archive
+        has it; the stored clip otherwise. None when the full text
+        would be chopped mid-code-block."""
+        text = full.get(str(entry["id"]))
+        if text is None:
+            return dict(entry)
+        safe = fence_safe_text(text, CONTEXT_MAX_MSG_CHARS)
+        if safe is None:
+            return None
+        out = dict(entry)
+        out["text"] = safe
+        return out
+
+    entries = []
+    added = set(chain_ids)
+    spent = 0
+    for c in chain:
+        got = hydrated(c)
+        if got is None:
+            got = dict(c)
+        got["parent"] = True
+        entries.append(got)
+        spent += estimate_tokens(got.get("text") or "")
+    preferred = {str(_who(trigger_msg).get("id"))}
+    preferred |= {str(c.get("author_id")) for c in chain
+                  if c.get("author_id")}
+
+    def fill(pool):
+        nonlocal spent
+        for h in pool:
+            hid = str(h["id"])
+            if hid in burst_ids or hid in chain_ids or hid in added:
+                continue
+            got = hydrated(h)
+            if got is None:
+                continue
+            cost = estimate_tokens(got.get("text") or "")
+            if spent + cost > CONTEXT_TOKEN_BUDGET:
+                continue
+            entries.append(got)
+            added.add(hid)
+            spent += cost
+
+    recent = sorted((h for h in chan_hist
+                     if str(h["id"]) not in burst_ids
+                     and str(h["id"]) not in chain_ids),
+                    key=lambda h: int(h["id"]), reverse=True)
+    fill([h for h in recent
+          if str(h.get("author_id")) in preferred])
+    fill(recent)
+    entries.sort(key=lambda h: int(h["id"]))
+    return entries, spent
 
 
 # ---------------------------------------------------------------------------
@@ -5956,9 +6143,14 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
                 hold_suspicious(f"{matched} (in {where})")
                 return False
 
-    # 4. Recent history, without the burst itself.
-    history = [h for h in chan_hist
-               if h["id"] not in burst_ids][-HISTORY_ATTACHED:]
+    # 4. Recent history, without the burst itself: the trigger's
+    #    parent chain first, then recent turns inside a ~2k-token
+    #    budget, preferring the people in this conversation; full
+    #    text from the archive where it has it, fence-safe.
+    history, history_tokens = build_context(
+        chan_hist, msg, reply_ctx, burst_ids,
+        archive=archive_texts(msg["channel_id"],
+                              {str(h["id"]) for h in chan_hist}))
 
     # 5. Generation permission (media.*) and plugin gates. may_generate
     #    is permission, not a decision: the worker judges whether
@@ -6009,6 +6201,10 @@ def enqueue_message(msg, cname, state, queue, dm=False, fragments=None,
         "documents": documents,
         "unviewable": unviewable,
         "history": history,
+        # Estimated tokens in history (CONTEXT_TOKEN_BUDGET is the
+        # cap; the parent chain may push a little past it, never the
+        # fill). The worker can see how much context it was handed.
+        "history_tokens": history_tokens,
         "may_generate": may_generate,
         "owner_command": owner_command,
         "burst": len(fragments) > 0,
@@ -6616,6 +6812,113 @@ def _reply_attachments(state, item, retry):
     return gen_id, approval, attachments, gen_files
 
 
+def _strip_leading_mention(text):
+    """Drop one leading @-mention ("<@123...>" or "@Name") so a
+    retraction addressed to the bot ("@Hex nvm") is judged on its
+    words."""
+    text = (text or "").strip()
+    if text.startswith("<@"):
+        end = text.find(">", 2)
+        if end != -1:
+            return text[end + 1:].strip()
+    if text.startswith("@"):
+        parts = text.split(None, 1)
+        return parts[1].strip() if len(parts) > 1 else ""
+    return text
+
+
+def _normalize_later(text):
+    return re.sub(r"\s+", " ", _strip_leading_mention(text)).strip().lower()
+
+
+# What the asker saying after their question means "drop the draft":
+# retractions ("nvm", "forget it", "figured it out") and premise
+# corrections ("wait, I meant the other one", "actually ..."). A
+# false positive costs little — the newer message is staged as a
+# follow-up and answered fresh — so the patterns are broad on purpose,
+# but they only ever fire on the asker's own words, and a long message
+# that merely mentions a phrase in passing does not match.
+_RETRACTION_STARTS = (
+    "nvm", "never mind", "nevermind", "forget it", "forget about it",
+    "don't worry about it", "scratch that", "ignore that", "ignore me",
+    "disregard", "cancel that", "figured it out", "solved it",
+    "got it", "all good", "never mind that",
+)
+_RETRACTION_SHORT_RE = re.compile(
+    r"\b(nvm|never ?mind|forget it|figured it out|solved it)\b")
+_CORRECTION_RES = (
+    re.compile(r"\bi meant\b"),
+    re.compile(r"^actually\b"),
+    re.compile(r"^wait[,.]?\s+(no|actually|the other|hold on)\b"),
+    re.compile(r"^correction\b"),
+    re.compile(r"^oops\b.*\b(meant|other|wrong|mistake)\b"),
+    re.compile(r"^hold on\b.*\b(meant|other|wrong|not)\b"),
+)
+
+
+def is_retraction(text):
+    """The asker taking their question back."""
+    t = _normalize_later(text)
+    if not t:
+        return False
+    for p in _RETRACTION_STARTS:
+        if t == p or t.startswith(p + " ") or t.startswith(p + ",") \
+                or t.startswith(p + ".") or t.startswith(p + "!") \
+                or t.startswith(p + "?"):
+            return True
+    return len(t) <= 40 and bool(_RETRACTION_SHORT_RE.search(t))
+
+
+def is_correction(text):
+    """The asker correcting the premise of their question."""
+    t = _normalize_later(text)
+    return bool(t) and any(rx.search(t) for rx in _CORRECTION_RES)
+
+
+def presend_check(state, item, qid, index):
+    """The pre-send recheck: what arrived in the channel after the
+    trigger, while the worker was drafting. Returns a ledger reason
+    when the drafted reply must not go out, else None. Only the
+    asker's own words retract or correct; an answer already given is
+    a human reply under the trigger (or one of its burst fragments).
+    Unrelated chatter matches nothing and never delays the send.
+    Reads only the recorded history — cheap, deterministic, no
+    Discord. A dropped draft is the caller's to settle "skipped"."""
+    if not qid or qid not in (index.get("channels") or {}):
+        return None
+    cid = str(item.get("channel_id") or "")
+    hist = (state.get("history") or {}).get(cid, [])
+    if not hist:
+        return None
+    try:
+        trigger_n = int(qid)
+    except (TypeError, ValueError):
+        return None
+    burst_ids = {str(qid)}
+    burst_ids |= {str(f) for f, t in (index.get("frags") or {}).items()
+                  if str(t) == str(qid)}
+    meta = (state.get("item_meta") or {}).get(str(qid)) or {}
+    asker_id = str(meta.get("author_id") or item.get("author_id") or "")
+    for h in hist:
+        try:
+            if int(h["id"]) <= trigger_n:
+                continue
+        except (TypeError, ValueError, KeyError):
+            continue
+        if str(h["id"]) in burst_ids or h.get("bot"):
+            continue
+        text = h.get("text") or ""
+        author_id = str(h.get("author_id") or "")
+        if author_id and author_id == asker_id:
+            if is_retraction(text):
+                return "superseded: asker retracted it"
+            if is_correction(text):
+                return "superseded: asker corrected the premise"
+        if h.get("reply_to") and str(h["reply_to"]) in burst_ids:
+            return "superseded: already answered in channel"
+    return None
+
+
 def process_outbox(state):
     """Send replies drafted by the worker, with output guardrails + dedup.
 
@@ -6755,6 +7058,20 @@ def process_outbox(state):
         if retry.get("next", 0) > time.time():
             remaining.append(item)  # waiting out the gap after a failure
             continue
+        # Pre-send recheck: what arrived in the channel while the
+        # worker was drafting. A retraction, a corrected premise, or
+        # an answer already given makes this draft stale: drop it
+        # (ledgered "skipped", so the sweep never resurrects it) and
+        # let the newer message be answered on its own. Unrelated
+        # chatter matches nothing and never delays the send. Fires and
+        # standalone posts answer nothing, so they skip the check.
+        if fire is None and not item.get("standalone"):
+            superseded = presend_check(state, item, qid, index)
+            if superseded:
+                _settle(state, item, "skipped", superseded, replied=True)
+                typing_clear(typing_keys)
+                settled.append(item)
+                continue
         if never_share_hit(state, item, qid, parts):
             hold_reply(state, item, qid, parts)
             typing_clear(typing_keys)

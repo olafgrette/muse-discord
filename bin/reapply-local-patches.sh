@@ -39,10 +39,19 @@
 #  - message-archive.patch (2026-11-25, Olaf): record_history also
 #    appends every ingested message to message-archive.jsonl, so the
 #    daily discord-memory-fold job has a durable source — state.json
-#    history keeps only 12 messages per channel. Local-only, never
+#    history keeps only 24 messages per channel. Local-only, never
 #    sent anywhere; regression test in tests/reliability/test_units.py.
 #    Apply AFTER hatch-egress-media-fetch.patch (generated against
 #    that tree).
+#  - context-and-presend-recheck.patch (2026-11-25, Olaf's #1+#2):
+#    queue items carry the trigger's parent chain first, then recent
+#    turns inside a ~2k-token budget preferring the people in the
+#    conversation, full text from the archive where it has it,
+#    fence-safe; and the monitor re-checks recorded history just
+#    before sending a drafted reply, dropping it (ledgered "skipped")
+#    when the asker retracted or corrected, or someone already
+#    answered. Tests in tests/monitorfixes/test_context_presend.py.
+#    Apply AFTER message-archive.patch (generated against that tree).
 #
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
@@ -101,6 +110,10 @@ check_patch "hatch-egress-media-fetch.patch" \
 
 check_patch "message-archive.patch" \
   "MESSAGE_ARCHIVE_FILE" \
+  "$DIR/monitor.py"
+
+check_patch "context-and-presend-recheck.patch" \
+  "CONTEXT_TOKEN_BUDGET" \
   "$DIR/monitor.py"
 
 if [ "$CHECK_ONLY" = "1" ]; then
