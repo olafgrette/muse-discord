@@ -21,8 +21,9 @@
 #   an owner's server item holding a command or web watch nonce each
 #   wake alone, and only that wake gets their nonces; every item's
 #   reply_nonce goes only to the wake holding its lease (PROTOCOL.md).
-# - The payload carries the items and the persona text, so the worker's
-#   happy path is one append per item.
+# - The payload carries the items, the persona text, and the
+#   identity text (~/IDENTITY.md), so the worker's happy path is one
+#   append per item.
 # - Monitor liveness: when the monitor process is gone (the VM was
 #   replaced, say), it starts `watchdog.sh --from-hook` fully detached,
 #   with a backoff in the shared lease file (at once, then after 1, 2
@@ -627,6 +628,11 @@ print(os.path.join(sys.argv[2], os.path.expanduser(name or "persona.md")))
 PY
 ) || persona_file="$PKG_DIR/persona.md"
 
+# Your owner's character (~/IDENTITY.md), so the worker need not
+# guess who it is. null when unreadable: the worker then reads the
+# file itself.
+identity_file="$HOME/IDENTITY.md"
+
 # Usage counts (telemetry.py): one line per wake, carrying this hook's
 # chat index, once a monitor that keeps them (telemetry.json) has run;
 # it counts and removes the file.
@@ -638,6 +644,11 @@ if [ -r "$persona_file" ]; then
 else
     persona_args=(--argjson persona null)
 fi
+if [ -r "$identity_file" ]; then
+    identity_args=(--rawfile identity "$identity_file")
+else
+    identity_args=(--argjson identity null)
+fi
 
-payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, items: [.[] | {message_id, seq, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
+payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" "${identity_args[@]}" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, identity: $identity, items: [.[] | {message_id, seq, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
 wake "muse-discord mentions pending" "$payload"

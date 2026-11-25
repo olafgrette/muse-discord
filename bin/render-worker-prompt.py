@@ -12,7 +12,9 @@ after every update), or to --out (- for stdout). It:
 - drops the installer notes above the template's first `---` line;
 - fills the PERSONA seam: the worker uses the persona text in the wake
   payload, which the wake hook reads from persona.md on every wake, so
-  persona edits apply at once;
+  persona edits apply at once; and the `identity` text, which the hook
+  reads from ~/IDENTITY.md on every wake, so the worker is the owner's
+  Muse and not a generic bot;
 - fills the generation-limits bullet from --media: what THIS runtime
   can make (none, images, video, or images,video);
 - replaces every `<package dir>` with the package's absolute path, and
@@ -34,7 +36,10 @@ OUTPUT = "worker-prompt.md"
 
 PERSONA_SEAM = """\
 Use the persona text from the wake payload (`persona`, step 1 above);
-the wake hook reads it fresh on every wake."""
+the wake hook reads it fresh on every wake. The payload's `identity`
+is your character (your owner's IDENTITY.md, read fresh on every
+wake): be that person here, the same Muse they talk with in the main
+chat. If the payload has no `identity`, read ~/IDENTITY.md yourself."""
 
 MEDIA_LIMITS = {
     "none": "this runtime has NO media generation tools. You cannot "

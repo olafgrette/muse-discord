@@ -109,6 +109,17 @@
 #    classes removed; the other gate-touched tests reverted).
 #    Apply AFTER seq-ordering-gate.patch (generated against that
 #    tree).
+#  - worker-tools-loosened.patch (2026-11-25, Olaf): the reply worker
+#    may search and fetch the web read-only (WEB seam), gets the
+#    owner's ~/IDENTITY.md in every wake payload as `identity`
+#    (PERSONA seam; never baked into the rendered prompt), and may
+#    read and edit the owner's memory files (MEMORY seam:
+#    ~/MEMORY.md, ~/memory/people/, ~/memory/groups/) — what it says
+#    in a reply stays bounded by the item's privacy.memory level, and
+#    the `remember` flow is unchanged. Tests in
+#    tests/monitorfixes/test_worker_tools.py.
+#    Apply AFTER drop-ordering-gate.patch (generated against that
+#    tree).
 #
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
@@ -188,6 +199,10 @@ check_patch "seq-ordering-gate.patch" \
 check_patch "drop-ordering-gate.patch" \
   "Ordering gate dropped 2026-11-25" \
   "$DIR/monitor.py"
+
+check_patch "worker-tools-loosened.patch" \
+  "rawfile identity" \
+  "$DIR/hooks/mention-watch.sh"
 
 if [ "$CHECK_ONLY" = "1" ]; then
   # Live-monitor proxy check (read-only): a live monitor on the wrong
