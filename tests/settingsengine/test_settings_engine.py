@@ -631,8 +631,9 @@ class Presets(unittest.TestCase):
         with self.assertRaises(MS.SettingsError):   # 1,240 members
             MS.preset_changes(st, "friends", S1, INFO)
         ch = MS.preset_changes(st, "friends", S3, INFO)
-        self.assertIn(C(S3, "privacy.memory", "everything"), ch)
-        self.assertTrue(MS.assess(st, ch, INFO).risky)  # confirm first
+        self.assertIn(C(S3, "privacy.memory", "friends"), ch)
+        # friends is not everything, so the preset is no longer risky
+        self.assertFalse(MS.assess(st, ch, INFO).risky)
         for pl in (DEF, DMS, GEN):
             with self.assertRaises(MS.SettingsError):
                 MS.preset_changes(st, "work", pl)

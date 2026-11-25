@@ -1,0 +1,82 @@
+diff --git a/monitor.py b/monitor.py
+index 7a27d76..9b6f267 100755
+--- a/monitor.py
++++ b/monitor.py
+@@ -5186,11 +5186,26 @@ def embed_host_allowed(url):
+                for s in EMBED_MEDIA_HOST_SUFFIXES)
+ 
+ 
++# LOCAL CHANGE 2026-11-25 (Olaf): Hatch's sandbox DNS interception
++# answers every external hostname with a synthetic 198.18.0.0/15
++# (CGNAT/benchmarking) address, one per host, and direct TCP to it is
++# intercepted by the Hatch egress proxy -- so it is an egress front,
++# not a LAN address. Python's ipaddress calls that range non-global,
++# which made _fetch_addrs refuse EVERY media fetch (the media dir
++# stayed empty; all attachment downloads logged "Refusing ... not a
++# public address"). Allow exactly that range; RFC1918, loopback,
++# link-local (incl. the 169.254.169.254 metadata address), reserved
++# and multicast addresses are still refused.
++_HATCH_EGRESS_NET = ipaddress.ip_network("198.18.0.0/15")
++
++
+ def _fetch_addrs(url):
+     """The addresses a media fetch of url may connect to, or None when it
+     must not be fetched at all: not https, not an allowlisted media host,
+     unresolvable, or resolving to ANY non-public address (private,
+-    loopback, link-local such as 169.254.169.254, reserved, multicast)."""
++    loopback, link-local such as 169.254.169.254, reserved, multicast)
++    -- except the Hatch egress range 198.18.0.0/15, which is the
++    sandbox's DNS-interception front, not a LAN address (see above)."""
+     try:
+         p = urllib.parse.urlparse(url)
+         port = p.port or 443
+@@ -5209,7 +5224,9 @@ def _fetch_addrs(url):
+             ip = ipaddress.ip_address(info[4][0].split("%")[0])
+         except ValueError:
+             return None
+-        if not ip.is_global or ip.is_multicast:
++        if ip.is_multicast:
++            return None
++        if not ip.is_global and ip not in _HATCH_EGRESS_NET:
+             return None
+         if str(ip) not in addrs:
+             addrs.append(str(ip))
+diff --git a/tests/security/test_security.py b/tests/security/test_security.py
+index f52e9be..9305736 100644
+--- a/tests/security/test_security.py
++++ b/tests/security/test_security.py
+@@ -48,6 +48,8 @@ FAKE_DNS = {
+     "media.giphy.com": ["151.101.2.2"],
+     "metadata.tenor.com": ["169.254.169.254"],
+     "lan.giphy.com": ["10.0.0.5"],
++    # LOCAL CHANGE 2026-11-25 (Olaf): Hatch sandbox DNS front.
++    "hatch-cdn.discordapp.com": ["198.18.202.91"],
+     "evil-tenor.com": ["203.0.113.66"],
+ }
+ 
+@@ -673,6 +675,25 @@ def f5_urllib_redirect_handler_checks_hops():
+     assert h.max_redirections == 3
+ 
+ 
++@test
++def f5_hatch_egress_range_allowed_but_private_still_refused():
++    # LOCAL CHANGE 2026-11-25 (Olaf): in the Hatch sandbox every
++    # external hostname resolves to a synthetic 198.18.0.0/15 address
++    # (the egress proxy's DNS front), which ipaddress calls
++    # non-global; _fetch_addrs must allow exactly that range, while
++    # still refusing genuinely private resolutions.
++    assert M._fetch_addrs("https://hatch-cdn.discordapp.com/a.png") == \
++        ["198.18.202.91"]
++    for bad in ["https://metadata.tenor.com/x", "https://lan.giphy.com/x",
++                "https://evil-tenor.com/x"]:
++        assert M._fetch_addrs(bad) is None, bad
++    reset()
++    CURL_HANDLER[0] = lambda cmd: curl_result(b"GIF89a\n200\nimage/gif\n")
++    data, ctype = M._fetch_complete("https://hatch-cdn.discordapp.com/a.gif",
++                                    1000, 5, "image")
++    assert data == b"GIF89a" and ctype == "image/gif", (data, ctype)
++
++
+ # ======================= Finding 6 =======================================
+ def _with_docs(docs):
+     M.collect_media = lambda m: ([], docs, [])

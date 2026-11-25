@@ -89,7 +89,7 @@ FEATURES = {
     "server_replies": ("off", "when-addressed", "conversational"),
     "dm_replies": ("off", "when-addressed", "conversational"),
     "dms_from": ("owners", "shared-servers", "anyone", "list", "nobody"),
-    "memory": ("everything", "public-only", "nothing"),
+    "memory": ("everything", "friends", "public-only", "nothing"),
     "suspicious": ("hold-for-review", "ignore", "answer"),
     "bots": ("ignore", "when-addressed"),
     "length": ("brief", "normal", "detailed"),

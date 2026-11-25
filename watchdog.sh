@@ -204,6 +204,30 @@ stop_proc() {
   sleep 1
 }
 
+# Local Hex patch: a live monitor on the wrong egress proxy.
+# daemonize() prefers the VPS proxy only when the tunnel is up at
+# (re)start time. After a runner wipe the watchdog restarts the monitor
+# within minutes — before the tunnel is back — so the monitor lands on
+# the Hatch egress proxy, and with a fresh heartbeat the watchdog never
+# restarts it again, while every REST poll risks "Remote end closed".
+# Restart the monitor when the tunnel IS up but the monitor is NOT on
+# the VPS proxy; the restart goes through daemonize(), which then picks
+# the VPS proxy up. No restart while the tunnel is down: it would land
+# on the Hatch proxy again. Returns 0 when a restart is needed.
+# $1 = alive() pattern for the monitor.
+monitor_needs_proxy_restart() {
+  local pid
+  pid="$(pgrep -f "^python3 $1" | head -1)"
+  [ -n "$pid" ] || return 1
+  # Tunnel up? (SOCKS listener answering on 1080.)
+  python3 -c "import socket,sys; s=socket.socket(); s.settimeout(2); sys.exit(0 if s.connect_ex(('127.0.0.1',1080))==0 else 1)" 2>/dev/null || return 1
+  # Monitor already on the VPS proxy? (Unreadable environ: do not restart
+  # on a guess.)
+  [ -r "/proc/$pid/environ" ] || return 1
+  tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -q "^ALL_PROXY=socks5h://127.0.0.1:1080$" && return 1
+  return 0
+}
+
 # Start a fully detached daemon via double-fork: the final process is
 # reparented to PID 1 immediately, so it is NOT part of this script's
 # process tree. (Plain `setsid ... &` leaves the child under this shell;
@@ -231,6 +255,24 @@ se = open(logf, 'a')
 os.dup2(si.fileno(), 0)
 os.dup2(so.fileno(), 1)
 os.dup2(se.fileno(), 2)
+# Prefer the VPS egress proxy (SOCKS 1080 + tinyproxy 8888) when the
+# tunnel is up: Discord REST calls through the Hatch egress proxy get
+# cut off mid-response ("Remote end closed"), which silently drops
+# replies. Fall back to the ambient proxy env when the tunnel is down.
+import socket
+for _port, _key, _val in ((1080, "ALL_PROXY", "socks5h://127.0.0.1:1080"),
+                          (1080, "all_proxy", "socks5h://127.0.0.1:1080"),
+                          (8888, "HTTP_PROXY", "http://127.0.0.1:8888"),
+                          (8888, "http_proxy", "http://127.0.0.1:8888"),
+                          (8888, "HTTPS_PROXY", "http://127.0.0.1:8888"),
+                          (8888, "https_proxy", "http://127.0.0.1:8888")):
+    _probe = socket.socket()
+    try:
+        _probe.settimeout(2)
+        if _probe.connect_ex(("127.0.0.1", _port)) == 0:
+            os.environ[_key] = _val
+    finally:
+        _probe.close()
 # argv[0]='python3' keeps the pgrep "^python3 ..." health checks matching.
 os.execv(sys.executable, ['python3', script])
 EOF
@@ -277,6 +319,7 @@ fi
 
 # ---------------- monitor ----------------
 MONITOR_HUNG=""
+MONITOR_WRONG_PROXY=""
 DEGRADED_SIG=""
 if alive "[m]onitor.py"; then
   HB_AGE="$(heartbeat_age)"
@@ -287,10 +330,16 @@ if alive "[m]onitor.py"; then
     stop_proc "[m]onitor.py"
     MONITOR_HUNG="$HB_AGE"
   else
-    echo "OK monitor alive"
-    GW_OFF="$(grep -o -m1 'GATEWAY DISABLED ([^)]*)' "$DIR/monitor.log" 2>/dev/null)"
-    if [ -n "$GW_OFF" ]; then
-      DEGRADED_SIG="monitor degraded: $GW_OFF in monitor.log; realtime ingest is off, so replies wait for the REST poll. See TROUBLESHOOTING.md, then restart the monitor."
+    if monitor_needs_proxy_restart "[m]onitor.py"; then
+      log "monitor alive but on Hatch egress proxy while VPS tunnel is up; restarting onto VPS proxy"
+      stop_proc "[m]onitor.py"
+      MONITOR_WRONG_PROXY=1
+    else
+      echo "OK monitor alive"
+      GW_OFF="$(grep -o -m1 'GATEWAY DISABLED ([^)]*)' "$DIR/monitor.log" 2>/dev/null)"
+      if [ -n "$GW_OFF" ]; then
+        DEGRADED_SIG="monitor degraded: $GW_OFF in monitor.log; realtime ingest is off, so replies wait for the REST poll. See TROUBLESHOOTING.md, then restart the monitor."
+      fi
     fi
   fi
 fi
@@ -308,6 +357,9 @@ if ! alive "[m]onitor.py"; then
       NOTE=""
       if [ -n "$MONITOR_HUNG" ]; then
         NOTE=" (it was stuck: heartbeat ${MONITOR_HUNG}s old; its log is monitor.log.1)"
+      fi
+      if [ -n "$MONITOR_WRONG_PROXY" ]; then
+        NOTE="$NOTE (was on Hatch egress proxy; restarted onto VPS proxy)"
       fi
       if ! grep -q "Bot user id" "$DIR/monitor.log" 2>/dev/null; then
         NOTE="$NOTE (identity pending: Discord is rate limiting or unreachable; it keeps retrying)"

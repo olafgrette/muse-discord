@@ -989,10 +989,12 @@ class FollowUps(MonitorBase):
         self.assertIsNone(self.kind(gmsg(U1, "and also")))
         self.answered()
         self.assertEqual(self.kind(gmsg(U1, "and also")), "follow_up")
-        # Only that person, not bots; per channel.
+        # LOCAL CHANGE 2026-11-24: per-channel, not per-person -- anyone
+        # in the channel counts, not just the person just answered.
+        # Bots still never count.
         self.setUp()   # a fresh monitor and state
         self.answered()
-        self.assertIsNone(self.kind(gmsg(U2, "me too")))
+        self.assertEqual(self.kind(gmsg(U2, "me too")), "follow_up")
         self.st["follow_up"][f"{CH}:{OTHER_BOT}"] = time.time()
         self.assertIsNone(self.kind(gmsg(OTHER_BOT, "beep", bot=True)))
         # A bot's item never opens a window.
@@ -1008,17 +1010,23 @@ class FollowUps(MonitorBase):
         self.assertEqual(self.kind(gmsg(U1, "here", channel=THREAD)),
                          "follow_up")
 
-    def test_closes_when_addressing_someone_else(self):
+    def test_addressing_someone_else_no_longer_closes(self):
+        # LOCAL CHANGE 2026-11-24: addressing someone else (@mention,
+        # reply, role mention) no longer closes the follow-up window --
+        # in a multi-person riff that is most messages. The worker
+        # judges whether a follow-up is clearly for someone else.
         self.answered()
-        self.assertIsNone(self.kind(gmsg(U1, "@bob look", mentions=[U2])))
-        self.assertIsNone(self.kind(gmsg(U1, "and also")))  # closed
+        self.assertEqual(self.kind(gmsg(U1, "@bob look", mentions=[U2])),
+                         "follow_up")
+        self.assertEqual(self.kind(gmsg(U1, "and also")), "follow_up")
         self.answered()
-        self.assertIsNone(self.kind(gmsg(U1, "yes", reply_to_author=U2)))
-        self.assertIsNone(self.kind(gmsg(U1, "and also")))
+        self.assertEqual(self.kind(gmsg(U1, "yes", reply_to_author=U2)),
+                         "follow_up")
+        self.assertEqual(self.kind(gmsg(U1, "and also")), "follow_up")
         self.answered()
         m = gmsg(U1, "team!")
         m["mention_roles"] = [ROLE]
-        self.assertIsNone(self.kind(m))
+        self.assertEqual(self.kind(m), "follow_up")
         self.answered()
         # A reply to the bot is direct address, not someone else.
         self.assertEqual(self.kind(gmsg(U1, "ok", reply_to_author=BOT)),
@@ -1030,16 +1038,18 @@ class FollowUps(MonitorBase):
         self.assertIsNone(self.kind(gmsg(U1, "and also")))
 
     def test_expiry_restart_and_no_self_extension(self):
-        key = f"{CH}:{U1}"
+        # LOCAL CHANGE 2026-11-24: the window is keyed by channel, not
+        # by "<channel>:<user>", and lasts 300s.
+        key = CH
         self.answered()
-        self.st["follow_up"][key] = time.time() - 121
+        self.st["follow_up"][key] = time.time() - 301
         self.assertIsNone(self.kind(gmsg(U1, "late")))
         self.answered()
         self.st["follow_up"][key] = time.time() - 100
         opened = self.st["follow_up"][key]
         self.assertEqual(self.kind(gmsg(U1, "one")), "follow_up")
         self.assertEqual(self.st["follow_up"][key], opened)  # not extended
-        self.st["follow_up"][key] = time.time() - 119
+        self.st["follow_up"][key] = time.time() - 299
         self.answered()  # the bot replies again: window restarts
         self.assertGreater(self.st["follow_up"][key], time.time() - 5)
         self.assertEqual(self.kind(gmsg(U1, "two")), "follow_up")

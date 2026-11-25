@@ -22,6 +22,7 @@ reply.lock
 .*.tmp
 quarantine.json
 mention_ledger.json
+message-archive.jsonl
 monitor.pid
 monitor.heartbeat
 watchdog_state.json

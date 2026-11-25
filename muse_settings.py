@@ -197,7 +197,8 @@ CORE = {
     # (Web watches are the owners' only: no setting. An old
     # abilities.web_watches is ignored, see RETIRED_KEYS.)
     "privacy.memory": Spec("choice", "public-only", "EDS",
-                           values=("everything", "public-only", "nothing"),
+                           values=("everything", "friends", "public-only",
+                                   "nothing"),
                            risky=True),
     "privacy.never_share": Spec("phrases", [], "E", discord_editable=False),
     # "answer" (no check at all) exists only so a migrated
@@ -2169,7 +2170,7 @@ _RANKS = {
     "who.replies": ("off", "when-addressed", "conversational"),
     "who.dms_from": ("owners", "shared-servers", "anyone"),
     "who.bots": ("ignore", "when-addressed"),
-    "privacy.memory": ("nothing", "public-only", "everything"),
+    "privacy.memory": ("nothing", "public-only", "friends", "everything"),
     "privacy.suspicious": ("ignore", "hold-for-review", "answer"),
 }
 
@@ -3043,6 +3044,7 @@ VALUE_LABELS = {
     ("style.length", "normal"): "Normal",
     ("style.length", "detailed"): "Detailed",
     ("privacy.memory", "everything"): "Anything it remembers",
+    ("privacy.memory", "friends"): "Friends-level facts",
     ("privacy.memory", "public-only"): "Public facts only",
     ("privacy.memory", "nothing"): "Nothing personal",
     ("privacy.suspicious", "hold-for-review"): "Hold for my review",
@@ -4090,7 +4092,7 @@ _IF_MEDIA, _IF_EMPTY = "if-media-on", "if-empty"
 WORK_NOTES = "Keep a professional tone. Keep replies brief."
 PRESETS = {
     "friends": ("Friends", {
-        "who.replies": "conversational", "privacy.memory": "everything",
+        "who.replies": "conversational", "privacy.memory": "friends",
         "limits.per_person_per_day": None, "limits.per_day": None,
         "who.bots": "when-addressed", "who.bot_exchange_limit": None,
         "media.per_day": None, "proactive.enabled": True}),

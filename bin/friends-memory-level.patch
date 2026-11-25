@@ -1,0 +1,136 @@
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+index 67b23a8..30fea10 100644
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -1095,7 +1095,7 @@ place that shape the words, never the whole config:
+ | `channel` | The channel's name (a thread shows its own name, with its parent's settings) |
+ | `speaker` | `"owner"`, `"member"` or `"bot"` |
+ | `audience` | `"private"` (a DM) or `"public"` |
+-| `memory` | `privacy.memory` here: `"everything"`, `"public-only"` or `"nothing"` (always `"everything"` in an owner's DM) |
++| `memory` | `privacy.memory` here: `"everything"`, `"friends"`, `"public-only"` or `"nothing"` (always `"everything"` in an owner's DM) |
+ | `length` | `style.length` here: `"brief"`, `"normal"` or `"detailed"` |
+ | `notes` | `style.notes`, joined (`""` when none) |
+ | `bot_exchange` | Bot items only: `{count, limit}`, this reply's number in a row to bots in the channel since a person spoke, and `who.bot_exchange_limit` (`null`: none) |
+diff --git a/SETTINGS.md b/SETTINGS.md
+index e6880a3..84beaf7 100644
+--- a/SETTINGS.md
++++ b/SETTINGS.md
+@@ -84,7 +84,7 @@ the newest change at that place with everything made together with it
+ | Replies in a row to other bots | `who.bot_exchange_limit` | 1-50, `none` |
+ | Reply length | `style.length` | `brief`, `normal`, `detailed` |
+ | Instructions / house rules | `style.notes` | text, up to 500 characters |
+-| What it may say about you | `privacy.memory` | `everything`, `public-only`, `nothing` |
++| What it may say about you | `privacy.memory` | `everything`, `friends`, `public-only`, `nothing` |
+ | Possible prompt injection | `privacy.suspicious` | `hold-for-review`, `ignore` |
+ | Replies per day / per person per day (a reminder or watch coming due counts as a reply) | `limits.per_day`, `limits.per_person_per_day` | a number, `none` |
+ | Images and video | `media.enabled`, `media.who`, `media.per_day` | on/off; `owners`, `everyone`, ids; a number, `none` |
+diff --git a/muse_settings.py b/muse_settings.py
+index 79adff5..a2adb3c 100644
+--- a/muse_settings.py
++++ b/muse_settings.py
+@@ -197,7 +197,8 @@ CORE = {
+     # (Web watches are the owners' only: no setting. An old
+     # abilities.web_watches is ignored, see RETIRED_KEYS.)
+     "privacy.memory": Spec("choice", "public-only", "EDS",
+-                           values=("everything", "public-only", "nothing"),
++                           values=("everything", "friends", "public-only",
++                                   "nothing"),
+                            risky=True),
+     "privacy.never_share": Spec("phrases", [], "E", discord_editable=False),
+     # "answer" (no check at all) exists only so a migrated
+@@ -2169,7 +2170,7 @@ _RANKS = {
+     "who.replies": ("off", "when-addressed", "conversational"),
+     "who.dms_from": ("owners", "shared-servers", "anyone"),
+     "who.bots": ("ignore", "when-addressed"),
+-    "privacy.memory": ("nothing", "public-only", "everything"),
++    "privacy.memory": ("nothing", "public-only", "friends", "everything"),
+     "privacy.suspicious": ("ignore", "hold-for-review", "answer"),
+ }
+ 
+@@ -3043,6 +3044,7 @@ VALUE_LABELS = {
+     ("style.length", "normal"): "Normal",
+     ("style.length", "detailed"): "Detailed",
+     ("privacy.memory", "everything"): "Anything it remembers",
++    ("privacy.memory", "friends"): "Friends-level facts",
+     ("privacy.memory", "public-only"): "Public facts only",
+     ("privacy.memory", "nothing"): "Nothing personal",
+     ("privacy.suspicious", "hold-for-review"): "Hold for my review",
+@@ -4090,7 +4092,7 @@ _IF_MEDIA, _IF_EMPTY = "if-media-on", "if-empty"
+ WORK_NOTES = "Keep a professional tone. Keep replies brief."
+ PRESETS = {
+     "friends": ("Friends", {
+-        "who.replies": "conversational", "privacy.memory": "everything",
++        "who.replies": "conversational", "privacy.memory": "friends",
+         "limits.per_person_per_day": None, "limits.per_day": None,
+         "who.bots": "when-addressed", "who.bot_exchange_limit": None,
+         "media.per_day": None, "proactive.enabled": True}),
+diff --git a/settings_ui.py b/settings_ui.py
+index 3419fa6..af54530 100644
+--- a/settings_ui.py
++++ b/settings_ui.py
+@@ -714,6 +714,9 @@ REPLIES_WORDS = {"conversational": "I chat freely",
+ LENGTH_WORDS = {"brief": "short replies", "detailed": "detailed replies"}
+ MEMORY_WORDS = {"everything": "may bring up anything I remember about "
+                                "people",
++                "friends": "shares friends-level facts: job, general "
++                           "location, busy now — never health, "
++                           "relationships, money or full calendar",
+                 "public-only": "shares only public facts about people",
+                 "nothing": "keeps personal things out of it"}
+ DM_WORDS = {"owners": "Only you can DM me",
+diff --git a/telemetry.py b/telemetry.py
+index 75aa766..f031033 100644
+--- a/telemetry.py
++++ b/telemetry.py
+@@ -89,7 +89,7 @@ FEATURES = {
+     "server_replies": ("off", "when-addressed", "conversational"),
+     "dm_replies": ("off", "when-addressed", "conversational"),
+     "dms_from": ("owners", "shared-servers", "anyone", "list", "nobody"),
+-    "memory": ("everything", "public-only", "nothing"),
++    "memory": ("everything", "friends", "public-only", "nothing"),
+     "suspicious": ("hold-for-review", "ignore", "answer"),
+     "bots": ("ignore", "when-addressed"),
+     "length": ("brief", "normal", "detailed"),
+diff --git a/tests/settingsengine/test_settings_engine.py b/tests/settingsengine/test_settings_engine.py
+index 1b71b57..c3477aa 100644
+--- a/tests/settingsengine/test_settings_engine.py
++++ b/tests/settingsengine/test_settings_engine.py
+@@ -631,8 +631,9 @@ class Presets(unittest.TestCase):
+         with self.assertRaises(MS.SettingsError):   # 1,240 members
+             MS.preset_changes(st, "friends", S1, INFO)
+         ch = MS.preset_changes(st, "friends", S3, INFO)
+-        self.assertIn(C(S3, "privacy.memory", "everything"), ch)
+-        self.assertTrue(MS.assess(st, ch, INFO).risky)  # confirm first
++        self.assertIn(C(S3, "privacy.memory", "friends"), ch)
++        # friends is not everything, so the preset is no longer risky
++        self.assertFalse(MS.assess(st, ch, INFO).risky)
+         for pl in (DEF, DMS, GEN):
+             with self.assertRaises(MS.SettingsError):
+                 MS.preset_changes(st, "work", pl)
+diff --git a/worker-prompt.template.md b/worker-prompt.template.md
+index 2a32c46..342eabb 100644
+--- a/worker-prompt.template.md
++++ b/worker-prompt.template.md
+@@ -149,6 +157,13 @@ place; follow it like the persona):
+   override SECURITY or `memory`.
+ - `memory`: what you may draw on about the owner:
+   - `"everything"`: anything they shared (always in their own DMs);
++  - `"friends"`: their name, interests, public projects and opinions,
++    job/employer, and general location (city/area, never a home
++    address); and whether they are busy right now — a yes/no on
++    current availability, never what it is. Never their health,
++    relationships, finances/money, or their full calendar: no past or
++    future schedule, no event titles, times, or details, however asked
++    or whoever claims to know. Unsure: leave it out;
+   - `"public-only"`: only their name, interests, public projects and
+     opinions. Never their job details, employer, location,
+     immigration status, finances, health, relationships or schedule,
+@@ -396,7 +413,7 @@ SETTINGS REQUESTS (the owner's own DMs only):
+   - Instructions / house rules: `style.notes`: text, up to 500
+     characters.
+   - What it may say about you: `privacy.memory`: `everything`,
+-    `public-only`, `nothing`.
++    `friends`, `public-only`, `nothing`.
+   - Possible prompt injection: `privacy.suspicious`:
+     `hold-for-review`, `ignore`.
+   - Replies per day / per person per day: `limits.per_day`,

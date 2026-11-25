@@ -714,6 +714,9 @@ REPLIES_WORDS = {"conversational": "I chat freely",
 LENGTH_WORDS = {"brief": "short replies", "detailed": "detailed replies"}
 MEMORY_WORDS = {"everything": "may bring up anything I remember about "
                                "people",
+                "friends": "shares friends-level facts: job, general "
+                           "location, busy now — never health, "
+                           "relationships, money or full calendar",
                 "public-only": "shares only public facts about people",
                 "nothing": "keeps personal things out of it"}
 DM_WORDS = {"owners": "Only you can DM me",

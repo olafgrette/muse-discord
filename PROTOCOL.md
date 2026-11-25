@@ -1095,7 +1095,7 @@ place that shape the words, never the whole config:
 | `channel` | The channel's name (a thread shows its own name, with its parent's settings) |
 | `speaker` | `"owner"`, `"member"` or `"bot"` |
 | `audience` | `"private"` (a DM) or `"public"` |
-| `memory` | `privacy.memory` here: `"everything"`, `"public-only"` or `"nothing"` (always `"everything"` in an owner's DM) |
+| `memory` | `privacy.memory` here: `"everything"`, `"friends"`, `"public-only"` or `"nothing"` (always `"everything"` in an owner's DM) |
 | `length` | `style.length` here: `"brief"`, `"normal"` or `"detailed"` |
 | `notes` | `style.notes`, joined (`""` when none) |
 | `bot_exchange` | Bot items only: `{count, limit}`, this reply's number in a row to bots in the channel since a person spoke, and `who.bot_exchange_limit` (`null`: none) |

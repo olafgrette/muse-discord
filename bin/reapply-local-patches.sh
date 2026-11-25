@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Re-apply Hex's local muse-discord patches after an upstream update.
+#
+# Background: local modifications to tracked upstream files, so a
+# `git merge --ff-only` (UPDATING.md step 3a) or a re-clone drops them.
+# This script restores them from the saved patches next to it:
+#  - vps-proxy-watchdog.patch (2026-11-23): Discord REST calls through
+#    the Hatch egress proxy get cut off mid-response ("Remote end
+#    closed" / IncompleteRead), which silently drops bot replies.
+#    watchdog.sh's daemonize() prefers the VPS egress proxy (SOCKS
+#    127.0.0.1:1080 + tinyproxy 127.0.0.1:8888) when the tunnel is up,
+#    and its monitor health check restarts a live monitor that is on
+#    the Hatch proxy once the tunnel is back up (a wipe restarts the
+#    monitor before the tunnel returns, so daemonize() alone is not
+#    enough).
+#  - follow-up-window.patch (2026-11-24, Olaf's "both"): monitor.py
+#    follow-up window 120s -> 300s, per-channel not per-person, and
+#    addressing someone else no longer closes it; worker-prompt
+#    template wording + FollowUps tests updated to match.
+#  - standalone-post.patch (2026-11-25, Olaf's "shoot"): a fresh
+#    standalone outbox item (standalone: true, no item/reply_to) in a
+#    guild channel needs no queued message and no reply_nonce; a
+#    standalone post also opens the channel's follow-up window.
+#    Apply AFTER follow-up-window.patch (generated against that tree).
+#  - friends-memory-level.patch (2026-11-24, Olaf's pick): a new
+#    `friends` privacy.memory level between public-only and everything
+#    — public facts plus job/employer, general location, and busy-or-free
+#    right now; never health, relationships, money, or the full calendar.
+#    Touches the settings spec, rank, Friends preset, settings-UI blurb,
+#    worker-prompt blurb, docs, telemetry, and the Presets test.
+#    Apply AFTER standalone-post.patch (generated against that tree).
+#  - hatch-egress-media-fetch.patch (2026-11-25, Olaf): Hatch's sandbox
+#    DNS answers every external hostname with a synthetic 198.18.0.0/15
+#    address, which ipaddress calls non-global, so _fetch_addrs refused
+#    EVERY media fetch; allow exactly that range (RFC1918, loopback,
+#    link-local, metadata and multicast still refused). Regression test
+#    in tests/security/test_security.py.
+#    Apply AFTER friends-memory-level.patch (generated against that tree).
+#  - message-archive.patch (2026-11-25, Olaf): record_history also
+#    appends every ingested message to message-archive.jsonl, so the
+#    daily discord-memory-fold job has a durable source — state.json
+#    history keeps only 12 messages per channel. Local-only, never
+#    sent anywhere; regression test in tests/reliability/test_units.py.
+#    Apply AFTER hatch-egress-media-fetch.patch (generated against
+#    that tree).
+#
+# Usage:
+#   bin/reapply-local-patches.sh          # apply any missing patch, report
+#   bin/reapply-local-patches.sh --check  # report only, change nothing
+#
+# Exit 0 when every patch is present (or was just applied cleanly);
+# exit 1 when a patch is missing and does not apply cleanly — surface
+# that, do not force it: the upstream file may have changed shape.
+set -u
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CHECK_ONLY=0
+[ "${1:-}" = "--check" ] && CHECK_ONLY=1
+
+fail=0
+# patch file | marker proving it is already applied
+check_patch() {
+  local patch="$1" marker="$2" target="$3"
+  if grep -qF "$marker" "$target" 2>/dev/null; then
+    echo "OK   $patch already applied ($target)"
+    return 0
+  fi
+  if [ "$CHECK_ONLY" = "1" ]; then
+    echo "MISS $patch not applied ($target)"
+    fail=1
+    return 0
+  fi
+  if git -C "$DIR" apply --check "$DIR/bin/$patch" 2>/dev/null; then
+    git -C "$DIR" apply "$DIR/bin/$patch" \
+      && echo "APPLIED $patch" \
+      || { echo "FAIL $patch: apply failed"; fail=1; }
+  else
+    echo "FAIL $patch: does not apply cleanly — upstream file changed shape; fix by hand"
+    fail=1
+  fi
+}
+
+check_patch "vps-proxy-watchdog.patch" \
+  "Prefer the VPS egress proxy" \
+  "$DIR/watchdog.sh"
+
+check_patch "follow-up-window.patch" \
+  "LOCAL CHANGE 2026-11-24 (Olaf): 120 -> 300s" \
+  "$DIR/monitor.py"
+
+check_patch "standalone-post.patch" \
+  "LOCAL CHANGE 2026-11-25 (Olaf" \
+  "$DIR/monitor.py"
+
+check_patch "friends-memory-level.patch" \
+  "values=(\"everything\", \"friends\"" \
+  "$DIR/muse_settings.py"
+
+check_patch "hatch-egress-media-fetch.patch" \
+  "Hatch's sandbox DNS interception" \
+  "$DIR/monitor.py"
+
+check_patch "message-archive.patch" \
+  "MESSAGE_ARCHIVE_FILE" \
+  "$DIR/monitor.py"
+
+if [ "$CHECK_ONLY" = "1" ]; then
+  # Live-monitor proxy check (read-only): a live monitor on the wrong
+  # proxy keeps erroring on every REST poll with a fresh heartbeat.
+  # The watchdog restarts it automatically on its next run once the
+  # VPS tunnel is up, so this is a flag, not a manual action.
+  pid="$(cat "$DIR/monitor.pid" 2>/dev/null || true)"
+  if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then
+    if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+        | grep -q "^ALL_PROXY=socks5h://127.0.0.1:1080$"; then
+      echo "OK   monitor pid $pid on VPS proxy"
+    else
+      echo "WARN monitor pid $pid NOT on VPS proxy — watchdog.sh restarts it automatically on its next run once the VPS tunnel is up"
+      fail=1
+    fi
+  else
+    echo "WARN no live monitor pid found"
+    fail=1
+  fi
+  errs="$(grep -c "Remote end closed\|IncompleteRead" "$DIR/monitor.log" 2>/dev/null || echo 0)"
+  echo "INFO monitor.log REST errors in current log: $errs"
+fi
+
+exit "$fail"

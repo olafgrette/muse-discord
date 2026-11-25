@@ -84,7 +84,7 @@ the newest change at that place with everything made together with it
 | Replies in a row to other bots | `who.bot_exchange_limit` | 1-50, `none` |
 | Reply length | `style.length` | `brief`, `normal`, `detailed` |
 | Instructions / house rules | `style.notes` | text, up to 500 characters |
-| What it may say about you | `privacy.memory` | `everything`, `public-only`, `nothing` |
+| What it may say about you | `privacy.memory` | `everything`, `friends`, `public-only`, `nothing` |
 | Possible prompt injection | `privacy.suspicious` | `hold-for-review`, `ignore` |
 | Replies per day / per person per day (a reminder or watch coming due counts as a reply) | `limits.per_day`, `limits.per_person_per_day` | a number, `none` |
 | Images and video | `media.enabled`, `media.who`, `media.per_day` | on/off; `owners`, `everyone`, ids; a number, `none` |

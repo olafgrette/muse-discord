@@ -405,5 +405,27 @@ class SendDeletedReplyTarget(unittest.TestCase):
                          and json.load(open(mod.OUTBOX_PROCESSING_FILE)))
 
 
+class F11MessageArchive(unittest.TestCase):
+    def test_record_history_appends_archive_lines(self):
+        mod = H.load_monitor()
+        st = new_state(mod)
+        m1 = msg("C1", "U1", "hello world")
+        m2 = msg("C1", "U2", "second message")
+        mod.record_history(st, "C1", [m1, m2])
+        with open(mod.MESSAGE_ARCHIVE_FILE) as f:
+            lines = [json.loads(x) for x in f if x.strip()]
+        self.assertEqual([r["id"] for r in lines], [m1["id"], m2["id"]])
+        self.assertEqual(lines[0]["author"], "userU1")
+        self.assertEqual(lines[0]["author_id"], "U1")
+        self.assertEqual(lines[0]["channel_id"], "C1")
+        self.assertEqual(lines[0]["text"], "hello world")
+        self.assertFalse(lines[0]["bot"])
+        # Re-recording the same messages does not duplicate the archive.
+        mod.record_history(st, "C1", [m1, m2])
+        with open(mod.MESSAGE_ARCHIVE_FILE) as f:
+            lines = [json.loads(x) for x in f if x.strip()]
+        self.assertEqual(len(lines), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

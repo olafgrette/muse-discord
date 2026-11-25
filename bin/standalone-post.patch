@@ -1,0 +1,104 @@
+diff --git a/monitor.py b/monitor.py
+index 861c8fc..7a27d76 100755
+--- a/monitor.py
++++ b/monitor.py
+@@ -6450,9 +6450,30 @@ def own_channel_problem(state, item, index):
+     on an item it was not handed (its id may be in the history it read).
+     An owner's command to post elsewhere goes through bin/discord-api.py
+     with the item's owner_command_nonce. A held reply an owner chose to
+-    send was checked when it was first drafted (bound_elsewhere)."""
++    send was checked when it was first drafted (bound_elsewhere).
++    LOCAL CHANGE 2026-11-25 (Olaf, "I actually don't care about this.
++    shoot."): a fresh standalone post -- standalone: true with NO item
++    and NO reply_to, in a GUILD channel -- needs no queued message and
++    no reply_nonce. The owner-DM gate above still refuses one into an
++    owner's DM channel, and a DM that is not a guild channel is not
++    bypassed here either (upstream test_review.py:
++    test_known_and_looked_up_channels_still_work -- a late standalone
++    into a non-owner's DM is still refused). never_share and the
++    secret scan still apply, and it carries no generation approval
++    (attachments need a queued item's live approval, so a standalone
++    post is text-only). A standalone item that DOES name an
++    item/reply_to is still a reply and is bound exactly as before, so
++    it cannot claim another item's files."""
+     if bound_elsewhere(state, item):
+         return None
++    if item.get("standalone") and not item.get("item") \
++            and not item.get("reply_to"):
++        cid = str(item.get("channel_id") or "")
++        if cid in CHANNELS or any(
++                str(c.get("id")) == cid
++                for cs in _GUILD_CHANNELS.values() for c in cs) \
++                or channel_kind(cid) == "guild":
++            return None
+     qid = _answered_id(state, item)
+     if not qid:
+         return "answers no queued message (set item to its message_id)"
+@@ -6742,6 +6763,12 @@ def process_outbox(state):
+                 # conversational follow-up window here.
+                 open_follow_up(state, item["channel_id"],
+                                meta.get("author_id"))
++            elif parts and item.get("standalone") and not qid:
++                # LOCAL CHANGE 2026-11-25: a fresh standalone post went
++                # out, so the channel's follow-up window opens too --
++                # people answering the post without an @mention still
++                # reach the bot. (The window is per-channel now.)
++                open_follow_up(state, item["channel_id"], BOT_ID)
+             settled.append(item)
+             typing_clear([], sent_in=item["channel_id"] if parts else None)
+             if qid:
+diff --git a/tests/security/test_security.py b/tests/security/test_security.py
+index dbff395..f52e9be 100644
+--- a/tests/security/test_security.py
++++ b/tests/security/test_security.py
+@@ -861,6 +861,31 @@ def f8_real_video_still_works():
+         assert len(frames) == 2, ("webm", frames)
+ 
+ 
++# ======================= LOCAL CHANGE 2026-11-25 =======================
++# Olaf ("I actually don't care about this. shoot."): a fresh
++# standalone post -- standalone: true with no item and no reply_to --
++# needs no queued message and no reply_nonce. It posts as plain text
++# in a guild channel; a standalone item that names an item/reply_to
++# is still bound as before (see
++# f1_reply_cannot_claim_other_item_or_channel above).
++@test
++def local_fresh_standalone_post_sends_text_only():
++    state = reset()
++    outbox([{"channel_id": GEN_CH, "text": "fresh update",
++             "standalone": True}])
++    M.process_outbox(state)
++    # Text-only sends go through api_post, not send_reply_with_files:
++    # one plain message in the guild channel, no reply reference, and
++    # no files anywhere (a standalone post carries no generation
++    # approval).
++    posts = [(p, d) for p, d in API_POSTS
++             if p == f"/channels/{GEN_CH}/messages"]
++    assert len(posts) == 1, f"standalone post did not send: {API_POSTS}"
++    assert posts[0][1].get("content") == "fresh update"
++    assert not posts[0][1].get("message_reference")
++    assert not FILE_SENDS, f"standalone post carried files: {FILE_SENDS}"
++
++
+ # ======================= housekeeping ====================================
+ @test
+ def misc_sweep_generated_item_dirs():
+diff --git a/worker-prompt.template.md b/worker-prompt.template.md
+index 8e71a90..4712d4f 100644
+--- a/worker-prompt.template.md
++++ b/worker-prompt.template.md
+@@ -54,6 +54,14 @@ the item itself.
+      (GENERATION POLICY); never a URL.
+    - `"standalone": true` (optional): a plain message, not a Discord
+      reply (ENDING CONVERSATIONS).
++   - A fresh standalone post (no queued item to answer -- your Muse
++     asked you to post an update, or you are reposting something):
++     `{"channel_id": "<channel_id>", "text": "...", "standalone":
++     true}` -- no `item`, no `reply_to`, no `reply_nonce`. It posts
++     as a plain message in that channel. Text only: attachments need
++     a queued item's live generation approval, so they never ride
++     on a standalone post; post media as a reply to a queued item
++     instead. Never a standalone post into a DM.
+    - `remember` (optional, an owner's own DM only): REMEMBERING.
+    - No reply deserved (JUDGMENT)? Write `{"item": "<message_id>",
+      "channel_id": "...", "reply_to": "<message_id>", "reply_nonce":

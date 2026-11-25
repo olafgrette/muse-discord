@@ -48,6 +48,8 @@ FAKE_DNS = {
     "media.giphy.com": ["151.101.2.2"],
     "metadata.tenor.com": ["169.254.169.254"],
     "lan.giphy.com": ["10.0.0.5"],
+    # LOCAL CHANGE 2026-11-25 (Olaf): Hatch sandbox DNS front.
+    "hatch-cdn.discordapp.com": ["198.18.202.91"],
     "evil-tenor.com": ["203.0.113.66"],
 }
 
@@ -673,6 +675,25 @@ def f5_urllib_redirect_handler_checks_hops():
     assert h.max_redirections == 3
 
 
+@test
+def f5_hatch_egress_range_allowed_but_private_still_refused():
+    # LOCAL CHANGE 2026-11-25 (Olaf): in the Hatch sandbox every
+    # external hostname resolves to a synthetic 198.18.0.0/15 address
+    # (the egress proxy's DNS front), which ipaddress calls
+    # non-global; _fetch_addrs must allow exactly that range, while
+    # still refusing genuinely private resolutions.
+    assert M._fetch_addrs("https://hatch-cdn.discordapp.com/a.png") == \
+        ["198.18.202.91"]
+    for bad in ["https://metadata.tenor.com/x", "https://lan.giphy.com/x",
+                "https://evil-tenor.com/x"]:
+        assert M._fetch_addrs(bad) is None, bad
+    reset()
+    CURL_HANDLER[0] = lambda cmd: curl_result(b"GIF89a\n200\nimage/gif\n")
+    data, ctype = M._fetch_complete("https://hatch-cdn.discordapp.com/a.gif",
+                                    1000, 5, "image")
+    assert data == b"GIF89a" and ctype == "image/gif", (data, ctype)
+
+
 # ======================= Finding 6 =======================================
 def _with_docs(docs):
     M.collect_media = lambda m: ([], docs, [])
@@ -859,6 +880,31 @@ def f8_real_video_still_works():
         frames = M.extract_frames(os.path.join(VID_DIR, "w.vid"),
                                   os.path.join(VID_DIR, "w"), 2)
         assert len(frames) == 2, ("webm", frames)
+
+
+# ======================= LOCAL CHANGE 2026-11-25 =======================
+# Olaf ("I actually don't care about this. shoot."): a fresh
+# standalone post -- standalone: true with no item and no reply_to --
+# needs no queued message and no reply_nonce. It posts as plain text
+# in a guild channel; a standalone item that names an item/reply_to
+# is still bound as before (see
+# f1_reply_cannot_claim_other_item_or_channel above).
+@test
+def local_fresh_standalone_post_sends_text_only():
+    state = reset()
+    outbox([{"channel_id": GEN_CH, "text": "fresh update",
+             "standalone": True}])
+    M.process_outbox(state)
+    # Text-only sends go through api_post, not send_reply_with_files:
+    # one plain message in the guild channel, no reply reference, and
+    # no files anywhere (a standalone post carries no generation
+    # approval).
+    posts = [(p, d) for p, d in API_POSTS
+             if p == f"/channels/{GEN_CH}/messages"]
+    assert len(posts) == 1, f"standalone post did not send: {API_POSTS}"
+    assert posts[0][1].get("content") == "fresh update"
+    assert not posts[0][1].get("message_reference")
+    assert not FILE_SENDS, f"standalone post carried files: {FILE_SENDS}"
 
 
 # ======================= housekeeping ====================================

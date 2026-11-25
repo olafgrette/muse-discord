@@ -1,0 +1,190 @@
+diff --git a/monitor.py b/monitor.py
+index 21544c5..861c8fc 100755
+--- a/monitor.py
++++ b/monitor.py
+@@ -302,7 +302,8 @@ if _OLD_BEHAVIOR.get("max_bot_turns") is not None:
+     print("WARNING: behavior.max_bot_turns was removed and is ignored; "
+           "the worker ends bot conversations by judgment.", flush=True)
+ # The conversational follow-up window (who.replies: conversational).
+-FOLLOW_UP_WINDOW_SECS = 120
++# LOCAL CHANGE 2026-11-24 (Olaf): 120 -> 300s, per-channel (see below).
++FOLLOW_UP_WINDOW_SECS = 300
+ # Test-only (the e2e harness's driver bots stand in for people): these
+ # author ids count as human everywhere the monitor checks author.bot
+ # (see is_bot_author). Absent or empty = no effect.
+@@ -1755,22 +1756,32 @@ def dms_enabled():
+ 
+ # ---------------------------------------------------------------------------
+ # Conversational follow-ups (who.replies: conversational, the default).
+-# After the bot's reply to a HUMAN is actually sent in a channel, that
+-# person's next messages there within FOLLOW_UP_WINDOW_SECS count as
+-# addressed, without an @mention or a Discord reply. Only that person;
+-# only the bot's own replies (re)open the window, so it cannot run on
+-# without the bot; a message that addresses someone else (a reply to
+-# another person's message, or an @mention of another user or a role)
+-# closes it and is not a follow-up. Threads are their own channels here.
+-# Follow-ups are coalesced, gated and ledgered like mentions, and the
+-# queue item says follow_up: true; the reconciliation sweep never
+-# requeues them (a missed follow-up is not a dropped mention).
+-# state["follow_up"]: {"<channel>:<user>": time the window opened}
++# After the bot's reply to a HUMAN is actually sent in a channel, the
++# next messages there within FOLLOW_UP_WINDOW_SECS count as addressed,
++# without an @mention or a Discord reply.
++# LOCAL CHANGE 2026-11-24 (Olaf, "both"): per-CHANNEL, not per-person,
++# and 300s, not 120s. In a multi-person riff the conversation bounces
++# between people, so a window that only the last person answered gets,
++# and that dies the moment anyone @mentions or replies to anyone else,
++# misses most of it. So: the window opens for the whole channel, and
++# addressing someone else no longer closes it -- the worker judges
++# whether a follow-up is clearly for someone else or needs no answer
++# ("ok", "lol") and stays silent then, as the worker prompt already
++# tells it to. Only the bot's own replies (re)open the window, so it
++# cannot run on without the bot; a human message never extends it.
++# Threads are their own channels here. Follow-ups are coalesced, gated
++# and ledgered like mentions, and the queue item says follow_up: true;
++# the reconciliation sweep never requeues them (a missed follow-up is
++# not a dropped mention).
++# state["follow_up"]: {"<channel>": time the window opened}. (Before
++# this change the key was "<channel>:<user>"; old per-user keys in a
++# persisted state file are simply ignored -- a window lasts 5 minutes,
++# so none survives a restart in practice.)
+ # ---------------------------------------------------------------------------
+ def open_follow_up(state, channel_id, user_id):
+     fu = state.setdefault("follow_up", {})
+     now = time.time()
+-    fu[f"{channel_id}:{user_id}"] = now
++    fu[str(channel_id)] = now
+     for k in [k for k, t in fu.items()
+               if now - t > FOLLOW_UP_WINDOW_SECS]:
+         del fu[k]
+@@ -1778,7 +1789,10 @@ def open_follow_up(state, channel_id, user_id):
+ 
+ def addresses_someone_else(msg):
+     """A Discord reply to someone else's message, or an @mention of
+-    another user or a role (the bot's own mention is direct address)."""
++    another user or a role (the bot's own mention is direct address).
++    LOCAL CHANGE 2026-11-24: no longer used to close the follow-up
++    window (see above) -- kept for callers/tests that still reference
++    it."""
+     if msg.get("message_reference"):
+         rm = msg.get("referenced_message") or {}
+         if _who(rm).get("id") != BOT_ID:
+@@ -1789,23 +1803,21 @@ def addresses_someone_else(msg):
+ 
+ 
+ def follow_up_open(state, msg):
+-    """True when msg falls in its author's open follow-up window in its
+-    channel (and does not address someone else, which closes it)."""
++    """True when msg falls in its channel's open follow-up window."""
+     fu = (state or {}).get("follow_up") or {}
+     author = _who(msg)
+-    key = f"{msg.get('channel_id')}:{author.get('id')}"
+-    opened = fu.get(key)
+-    if opened is None or is_bot_author(author):
++    if is_bot_author(author):
++        return False
++    channel_id = str(msg.get("channel_id"))
++    opened = fu.get(channel_id)
++    if opened is None:
+         return False
+     ts = _snowflake_ts(msg.get("id")) or time.time()
+     if ts > opened + FOLLOW_UP_WINDOW_SECS:
+-        fu.pop(key, None)
++        fu.pop(channel_id, None)
+         return False
+     if ts < opened - 2:
+         return False  # written before the bot's reply landed
+-    if addresses_someone_else(msg):
+-        fu.pop(key, None)
+-        return False
+     return True
+ 
+ 
+diff --git a/tests/settings/test_settings.py b/tests/settings/test_settings.py
+index 0ef74e4..d1ff5aa 100644
+--- a/tests/settings/test_settings.py
++++ b/tests/settings/test_settings.py
+@@ -989,10 +989,12 @@ class FollowUps(MonitorBase):
+         self.assertIsNone(self.kind(gmsg(U1, "and also")))
+         self.answered()
+         self.assertEqual(self.kind(gmsg(U1, "and also")), "follow_up")
+-        # Only that person, not bots; per channel.
++        # LOCAL CHANGE 2026-11-24: per-channel, not per-person -- anyone
++        # in the channel counts, not just the person just answered.
++        # Bots still never count.
+         self.setUp()   # a fresh monitor and state
+         self.answered()
+-        self.assertIsNone(self.kind(gmsg(U2, "me too")))
++        self.assertEqual(self.kind(gmsg(U2, "me too")), "follow_up")
+         self.st["follow_up"][f"{CH}:{OTHER_BOT}"] = time.time()
+         self.assertIsNone(self.kind(gmsg(OTHER_BOT, "beep", bot=True)))
+         # A bot's item never opens a window.
+@@ -1008,17 +1010,23 @@ class FollowUps(MonitorBase):
+         self.assertEqual(self.kind(gmsg(U1, "here", channel=THREAD)),
+                          "follow_up")
+ 
+-    def test_closes_when_addressing_someone_else(self):
++    def test_addressing_someone_else_no_longer_closes(self):
++        # LOCAL CHANGE 2026-11-24: addressing someone else (@mention,
++        # reply, role mention) no longer closes the follow-up window --
++        # in a multi-person riff that is most messages. The worker
++        # judges whether a follow-up is clearly for someone else.
+         self.answered()
+-        self.assertIsNone(self.kind(gmsg(U1, "@bob look", mentions=[U2])))
+-        self.assertIsNone(self.kind(gmsg(U1, "and also")))  # closed
++        self.assertEqual(self.kind(gmsg(U1, "@bob look", mentions=[U2])),
++                         "follow_up")
++        self.assertEqual(self.kind(gmsg(U1, "and also")), "follow_up")
+         self.answered()
+-        self.assertIsNone(self.kind(gmsg(U1, "yes", reply_to_author=U2)))
+-        self.assertIsNone(self.kind(gmsg(U1, "and also")))
++        self.assertEqual(self.kind(gmsg(U1, "yes", reply_to_author=U2)),
++                         "follow_up")
++        self.assertEqual(self.kind(gmsg(U1, "and also")), "follow_up")
+         self.answered()
+         m = gmsg(U1, "team!")
+         m["mention_roles"] = [ROLE]
+-        self.assertIsNone(self.kind(m))
++        self.assertEqual(self.kind(m), "follow_up")
+         self.answered()
+         # A reply to the bot is direct address, not someone else.
+         self.assertEqual(self.kind(gmsg(U1, "ok", reply_to_author=BOT)),
+@@ -1030,16 +1038,18 @@ class FollowUps(MonitorBase):
+         self.assertIsNone(self.kind(gmsg(U1, "and also")))
+ 
+     def test_expiry_restart_and_no_self_extension(self):
+-        key = f"{CH}:{U1}"
++        # LOCAL CHANGE 2026-11-24: the window is keyed by channel, not
++        # by "<channel>:<user>", and lasts 300s.
++        key = CH
+         self.answered()
+-        self.st["follow_up"][key] = time.time() - 121
++        self.st["follow_up"][key] = time.time() - 301
+         self.assertIsNone(self.kind(gmsg(U1, "late")))
+         self.answered()
+         self.st["follow_up"][key] = time.time() - 100
+         opened = self.st["follow_up"][key]
+         self.assertEqual(self.kind(gmsg(U1, "one")), "follow_up")
+         self.assertEqual(self.st["follow_up"][key], opened)  # not extended
+-        self.st["follow_up"][key] = time.time() - 119
++        self.st["follow_up"][key] = time.time() - 299
+         self.answered()  # the bot replies again: window restarts
+         self.assertGreater(self.st["follow_up"][key], time.time() - 5)
+         self.assertEqual(self.kind(gmsg(U1, "two")), "follow_up")
+diff --git a/worker-prompt.template.md b/worker-prompt.template.md
+index 2a32c46..8e71a90 100644
+--- a/worker-prompt.template.md
++++ b/worker-prompt.template.md
+@@ -203,8 +203,10 @@ REACHING OUT ON YOUR OWN (`kind: "proactive"`):
+   sends them a Yes button, so say they'll get one. Only for the person
+   themselves, in their own words, never on anyone's behalf.
+ 
+-FOLLOW-UPS (`follow_up: true`): the person you just answered kept
+-talking within a couple of minutes, without a mention or reply. It is
++FOLLOW-UPS (`follow_up: true`): someone in the channel kept talking
++within five minutes of your reply, without a mention or reply to you
++-- not necessarily the person you just answered, and they may be
++replying to or @mentioning someone else in the channel. It is
+ probably for you: answer it like any message. If it is clearly for
+ someone else or needs no answer ("ok", "lol"), append a `silent` item,
+ without comment.

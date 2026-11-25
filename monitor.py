@@ -89,6 +89,13 @@ OUTBOX_PROCESSING_FILE = os.path.join(BASE_DIR,
 # Malformed outbox items, set aside for the owner's review (last 100).
 OUTBOX_REJECTED_FILE = os.path.join(BASE_DIR, "reply_outbox.rejected.json")
 MEDIA_DIR = os.path.join(BASE_DIR, "media")
+# Local archive of every message the monitor ingests, one JSON line each
+# (id, channel_id, author, author_id, bot, full text, ts). The rolling
+# state.json history keeps only 12 messages per channel, so a daily
+# memory fold over the day's traffic needs a durable source; this file
+# is it. Local-only, read by Olaf's own agent for his memory — never
+# sent anywhere. Pruned to 90 days by the daily discord-memory-fold job.
+MESSAGE_ARCHIVE_FILE = os.path.join(BASE_DIR, "message-archive.jsonl")
 GENERATED_DIR = os.path.join(BASE_DIR, "generated")
 PLUGINS_DIR = os.path.join(BASE_DIR, "plugins")
 
@@ -302,7 +309,8 @@ if _OLD_BEHAVIOR.get("max_bot_turns") is not None:
     print("WARNING: behavior.max_bot_turns was removed and is ignored; "
           "the worker ends bot conversations by judgment.", flush=True)
 # The conversational follow-up window (who.replies: conversational).
-FOLLOW_UP_WINDOW_SECS = 120
+# LOCAL CHANGE 2026-11-24 (Olaf): 120 -> 300s, per-channel (see below).
+FOLLOW_UP_WINDOW_SECS = 300
 # Test-only (the e2e harness's driver bots stand in for people): these
 # author ids count as human everywhere the monitor checks author.bot
 # (see is_bot_author). Absent or empty = no effect.
@@ -1755,22 +1763,32 @@ def dms_enabled():
 
 # ---------------------------------------------------------------------------
 # Conversational follow-ups (who.replies: conversational, the default).
-# After the bot's reply to a HUMAN is actually sent in a channel, that
-# person's next messages there within FOLLOW_UP_WINDOW_SECS count as
-# addressed, without an @mention or a Discord reply. Only that person;
-# only the bot's own replies (re)open the window, so it cannot run on
-# without the bot; a message that addresses someone else (a reply to
-# another person's message, or an @mention of another user or a role)
-# closes it and is not a follow-up. Threads are their own channels here.
-# Follow-ups are coalesced, gated and ledgered like mentions, and the
-# queue item says follow_up: true; the reconciliation sweep never
-# requeues them (a missed follow-up is not a dropped mention).
-# state["follow_up"]: {"<channel>:<user>": time the window opened}
+# After the bot's reply to a HUMAN is actually sent in a channel, the
+# next messages there within FOLLOW_UP_WINDOW_SECS count as addressed,
+# without an @mention or a Discord reply.
+# LOCAL CHANGE 2026-11-24 (Olaf, "both"): per-CHANNEL, not per-person,
+# and 300s, not 120s. In a multi-person riff the conversation bounces
+# between people, so a window that only the last person answered gets,
+# and that dies the moment anyone @mentions or replies to anyone else,
+# misses most of it. So: the window opens for the whole channel, and
+# addressing someone else no longer closes it -- the worker judges
+# whether a follow-up is clearly for someone else or needs no answer
+# ("ok", "lol") and stays silent then, as the worker prompt already
+# tells it to. Only the bot's own replies (re)open the window, so it
+# cannot run on without the bot; a human message never extends it.
+# Threads are their own channels here. Follow-ups are coalesced, gated
+# and ledgered like mentions, and the queue item says follow_up: true;
+# the reconciliation sweep never requeues them (a missed follow-up is
+# not a dropped mention).
+# state["follow_up"]: {"<channel>": time the window opened}. (Before
+# this change the key was "<channel>:<user>"; old per-user keys in a
+# persisted state file are simply ignored -- a window lasts 5 minutes,
+# so none survives a restart in practice.)
 # ---------------------------------------------------------------------------
 def open_follow_up(state, channel_id, user_id):
     fu = state.setdefault("follow_up", {})
     now = time.time()
-    fu[f"{channel_id}:{user_id}"] = now
+    fu[str(channel_id)] = now
     for k in [k for k, t in fu.items()
               if now - t > FOLLOW_UP_WINDOW_SECS]:
         del fu[k]
@@ -1778,7 +1796,10 @@ def open_follow_up(state, channel_id, user_id):
 
 def addresses_someone_else(msg):
     """A Discord reply to someone else's message, or an @mention of
-    another user or a role (the bot's own mention is direct address)."""
+    another user or a role (the bot's own mention is direct address).
+    LOCAL CHANGE 2026-11-24: no longer used to close the follow-up
+    window (see above) -- kept for callers/tests that still reference
+    it."""
     if msg.get("message_reference"):
         rm = msg.get("referenced_message") or {}
         if _who(rm).get("id") != BOT_ID:
@@ -1789,23 +1810,21 @@ def addresses_someone_else(msg):
 
 
 def follow_up_open(state, msg):
-    """True when msg falls in its author's open follow-up window in its
-    channel (and does not address someone else, which closes it)."""
+    """True when msg falls in its channel's open follow-up window."""
     fu = (state or {}).get("follow_up") or {}
     author = _who(msg)
-    key = f"{msg.get('channel_id')}:{author.get('id')}"
-    opened = fu.get(key)
-    if opened is None or is_bot_author(author):
+    if is_bot_author(author):
+        return False
+    channel_id = str(msg.get("channel_id"))
+    opened = fu.get(channel_id)
+    if opened is None:
         return False
     ts = _snowflake_ts(msg.get("id")) or time.time()
     if ts > opened + FOLLOW_UP_WINDOW_SECS:
-        fu.pop(key, None)
+        fu.pop(channel_id, None)
         return False
     if ts < opened - 2:
         return False  # written before the bot's reply landed
-    if addresses_someone_else(msg):
-        fu.pop(key, None)
-        return False
     return True
 
 
@@ -5174,11 +5193,26 @@ def embed_host_allowed(url):
                for s in EMBED_MEDIA_HOST_SUFFIXES)
 
 
+# LOCAL CHANGE 2026-11-25 (Olaf): Hatch's sandbox DNS interception
+# answers every external hostname with a synthetic 198.18.0.0/15
+# (CGNAT/benchmarking) address, one per host, and direct TCP to it is
+# intercepted by the Hatch egress proxy -- so it is an egress front,
+# not a LAN address. Python's ipaddress calls that range non-global,
+# which made _fetch_addrs refuse EVERY media fetch (the media dir
+# stayed empty; all attachment downloads logged "Refusing ... not a
+# public address"). Allow exactly that range; RFC1918, loopback,
+# link-local (incl. the 169.254.169.254 metadata address), reserved
+# and multicast addresses are still refused.
+_HATCH_EGRESS_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
 def _fetch_addrs(url):
     """The addresses a media fetch of url may connect to, or None when it
     must not be fetched at all: not https, not an allowlisted media host,
     unresolvable, or resolving to ANY non-public address (private,
-    loopback, link-local such as 169.254.169.254, reserved, multicast)."""
+    loopback, link-local such as 169.254.169.254, reserved, multicast)
+    -- except the Hatch egress range 198.18.0.0/15, which is the
+    sandbox's DNS-interception front, not a LAN address (see above)."""
     try:
         p = urllib.parse.urlparse(url)
         port = p.port or 443
@@ -5197,7 +5231,9 @@ def _fetch_addrs(url):
             ip = ipaddress.ip_address(info[4][0].split("%")[0])
         except ValueError:
             return None
-        if not ip.is_global or ip.is_multicast:
+        if ip.is_multicast:
+            return None
+        if not ip.is_global and ip not in _HATCH_EGRESS_NET:
             return None
         if str(ip) not in addrs:
             addrs.append(str(ip))
@@ -5357,6 +5393,37 @@ def sweep_media():
             pass
 
 
+def _archive_message(channel_id, m):
+    """Append one ingested message to the local archive (see
+    MESSAGE_ARCHIVE_FILE). Best-effort: a failed write must never break
+    message handling. Duplicates are possible across restarts; the
+    memory-fold job dedupes by message id."""
+    try:
+        author = _who(m)
+        rec = {
+            "id": m["id"],
+            "channel_id": channel_id,
+            "author": author.get("username", "?"),
+            "author_id": author.get("id"),
+            "bot": is_bot_author(author),
+            "text": m.get("content") or "",
+            "ts": m.get("timestamp"),
+        }
+        display = ((m.get("member") or {}).get("nick")
+                   or author.get("global_name"))
+        if display and display != rec["author"]:
+            rec["display"] = display
+        if m.get("webhook_id"):
+            rec["webhook"] = True
+        if m.get("attachments"):
+            rec["attachments"] = [a.get("filename") for a in
+                                  m["attachments"] if a.get("filename")]
+        with open(MESSAGE_ARCHIVE_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def record_history(state, channel_id, messages):
     """Keep a rolling window of recent messages per channel/DM so the reply
     worker can draft with conversational context instead of starting cold.
@@ -5390,6 +5457,7 @@ def record_history(state, channel_id, messages):
             entry["display"] = display
         hist.append(entry)
         seen_ids.add(m["id"])
+        _archive_message(channel_id, m)
     # Sorted: the poll re-reads messages the gateway already recorded,
     # and an old one re-added must not land after newer ones.
     hist.sort(key=lambda h: int(h["id"]))
@@ -6438,9 +6506,30 @@ def own_channel_problem(state, item, index):
     on an item it was not handed (its id may be in the history it read).
     An owner's command to post elsewhere goes through bin/discord-api.py
     with the item's owner_command_nonce. A held reply an owner chose to
-    send was checked when it was first drafted (bound_elsewhere)."""
+    send was checked when it was first drafted (bound_elsewhere).
+    LOCAL CHANGE 2026-11-25 (Olaf, "I actually don't care about this.
+    shoot."): a fresh standalone post -- standalone: true with NO item
+    and NO reply_to, in a GUILD channel -- needs no queued message and
+    no reply_nonce. The owner-DM gate above still refuses one into an
+    owner's DM channel, and a DM that is not a guild channel is not
+    bypassed here either (upstream test_review.py:
+    test_known_and_looked_up_channels_still_work -- a late standalone
+    into a non-owner's DM is still refused). never_share and the
+    secret scan still apply, and it carries no generation approval
+    (attachments need a queued item's live approval, so a standalone
+    post is text-only). A standalone item that DOES name an
+    item/reply_to is still a reply and is bound exactly as before, so
+    it cannot claim another item's files."""
     if bound_elsewhere(state, item):
         return None
+    if item.get("standalone") and not item.get("item") \
+            and not item.get("reply_to"):
+        cid = str(item.get("channel_id") or "")
+        if cid in CHANNELS or any(
+                str(c.get("id")) == cid
+                for cs in _GUILD_CHANNELS.values() for c in cs) \
+                or channel_kind(cid) == "guild":
+            return None
     qid = _answered_id(state, item)
     if not qid:
         return "answers no queued message (set item to its message_id)"
@@ -6730,6 +6819,12 @@ def process_outbox(state):
                 # conversational follow-up window here.
                 open_follow_up(state, item["channel_id"],
                                meta.get("author_id"))
+            elif parts and item.get("standalone") and not qid:
+                # LOCAL CHANGE 2026-11-25: a fresh standalone post went
+                # out, so the channel's follow-up window opens too --
+                # people answering the post without an @mention still
+                # reach the bot. (The window is per-channel now.)
+                open_follow_up(state, item["channel_id"], BOT_ID)
             settled.append(item)
             typing_clear([], sent_in=item["channel_id"] if parts else None)
             if qid:
