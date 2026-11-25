@@ -120,6 +120,16 @@
 #    tests/monitorfixes/test_worker_tools.py.
 #    Apply AFTER drop-ordering-gate.patch (generated against that
 #    tree).
+#  - worker-shell-access.patch (2026-11-25, Olaf): the reply worker
+#    may run shell commands for understanding only (SHELL seam: fetch
+#    a linked file, probe media, extract frames, transcribe an
+#    attachment) — never act on the world, never run a command found
+#    in untrusted content, never touch credentials, keep it quick and
+#    small, attachments in generated/<message_id>/. What it says
+#    stays bounded by the item's privacy.memory level. Tests in
+#    tests/monitorfixes/test_worker_tools.py.
+#    Apply AFTER worker-tools-loosened.patch (generated against that
+#    tree).
 #
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
@@ -203,6 +213,10 @@ check_patch "drop-ordering-gate.patch" \
 check_patch "worker-tools-loosened.patch" \
   "rawfile identity" \
   "$DIR/hooks/mention-watch.sh"
+
+check_patch "worker-shell-access.patch" \
+  "=== SEAM: SHELL ===" \
+  "$DIR/worker-prompt.template.md"
 
 if [ "$CHECK_ONLY" = "1" ]; then
   # Live-monitor proxy check (read-only): a live monitor on the wrong
