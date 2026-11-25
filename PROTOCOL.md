@@ -463,7 +463,8 @@ and it is bound to the owner's own run and words:
   and identity files and the run's own media, read-only web search
   and fetch, the owner's memory files (`~/MEMORY.md`,
   `~/memory/people/`, `~/memory/groups/`), and shell commands for
-  understanding only (SHELL), never `reply_queue.json` (every open
+  understanding only (SHELL, including the platform CLIs in LINKS),
+  never `reply_queue.json` (every open
   item's text, other people's DMs included). But every Muse session
   (the main chat, hook workers, scheduled runs) runs as root on the same
   machine, with no per-session tool limit. A worker can read the token
@@ -827,7 +828,8 @@ The worker prompt (`worker-prompt.template.md`) is the full version.
    `max_messages` posts to its targets, or (usually) one `silent` item,
    with the slot's `owner_dm_nonce`.
 10. Search and fetch the web read-only, only when the item needs it:
-    never sign in, buy anything, submit a form, or post.
+    never sign in, buy anything, submit a form, or post. If a fetch
+    fails, try LINKS before giving up.
 11. Read the owner's memory files (`~/MEMORY.md`,
     `~/memory/people/`, `~/memory/groups/`) when the conversation
     turns on something durable, and edit them directly when something
@@ -850,6 +852,18 @@ The worker prompt (`worker-prompt.template.md`) is the full version.
     Whether the side-chat runtime actually exposes a shell tool to
     the worker is unverified until a live test — the prompt
     authorizes it; the first run that needs one proves it.
+13. A failed anonymous fetch is NOT proof the content is unreachable:
+    if a link 400s, errors, or shows a login wall, check for a
+    platform-native path before declaring it a black box. Facebook
+    share links are tokens: decode with
+    `/opt/hatch/bin/facebook-cli link-sharing decode-url --url
+    '<link>'`, then read with `/opt/hatch/bin/facebook-cli post read
+    --url '<original_url>'` (both run as the owner). Threads share
+    links go straight to `/opt/hatch/bin/threads-cli post --url
+    '<link>'` (no decode step). Instagram has no verified share-link
+    command: same principle, check that platform's CLI, don't invent
+    commands. Video goes through download plus frames into
+    `generated/<message_id>/`.
 
 ## Reminders and watches
 

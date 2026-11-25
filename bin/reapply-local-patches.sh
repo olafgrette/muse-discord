@@ -130,6 +130,17 @@
 #    tests/monitorfixes/test_worker_tools.py.
 #    Apply AFTER worker-tools-loosened.patch (generated against that
 #    tree).
+#  - facebook-share-links.patch (2026-11-25, Olaf): a failed anonymous
+#    fetch is NOT proof the content is unreachable (LINKS seam): check
+#    for a platform-native path before declaring a link a black box.
+#    Facebook share links are tokens — decode with
+#    `facebook-cli link-sharing decode-url`, then read with
+#    `facebook-cli post read`; Threads share links go straight to
+#    `threads-cli post --url`. Instagram has no verified share-link
+#    command: same principle, don't invent commands. Tests in
+#    tests/monitorfixes/test_worker_tools.py.
+#    Apply AFTER worker-shell-access.patch (generated against that
+#    tree).
 #
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
@@ -216,6 +227,10 @@ check_patch "worker-tools-loosened.patch" \
 
 check_patch "worker-shell-access.patch" \
   "=== SEAM: SHELL ===" \
+  "$DIR/worker-prompt.template.md"
+
+check_patch "facebook-share-links.patch" \
+  "=== SEAM: LINKS ===" \
   "$DIR/worker-prompt.template.md"
 
 if [ "$CHECK_ONLY" = "1" ]; then
