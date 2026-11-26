@@ -109,6 +109,18 @@
 #    classes removed; the other gate-touched tests reverted).
 #    Apply AFTER seq-ordering-gate.patch (generated against that
 #    tree).
+#  - ledger-sweep-preserve-reason.patch (2026-11-25, Hex prep): the
+#    reconciliation sweep rewrote a terminal ledger entry ("skipped"
+#    with its reason — a pre-send-recheck drop, a silent worker call,
+#    a refused schedule) as "replied" / "sweep sync" whenever the id
+#    sat in replied_to (dedup), claiming a reply that never went out
+#    and destroying the only record of why the draft was dropped
+#    (live: olafcord run-A test 3, 2026-11-25). The sweep now leaves
+#    terminal entries alone and only syncs a missing or non-terminal
+#    one. Regression test in
+#    tests/monitorfixes/test_context_presend.py.
+#    Apply AFTER drop-ordering-gate.patch (generated against that
+#    tree).
 #  - worker-tools-loosened.patch (2026-11-25, Olaf): the reply worker
 #    may search and fetch the web read-only (WEB seam), gets the
 #    owner's ~/IDENTITY.md in every wake payload as `identity`
@@ -232,6 +244,10 @@ check_patch "seq-ordering-gate.patch" \
 
 check_patch "drop-ordering-gate.patch" \
   "Ordering gate dropped 2026-11-25" \
+  "$DIR/monitor.py"
+
+check_patch "ledger-sweep-preserve-reason.patch" \
+  "A terminal entry already explains the outcome" \
   "$DIR/monitor.py"
 
 check_patch "worker-tools-loosened.patch" \

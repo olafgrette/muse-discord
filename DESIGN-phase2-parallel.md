@@ -420,6 +420,17 @@ is the evidence for a Phase 2b re-draft. The worker prompt's
 FRESHNESS guidance still applies to whatever history the worker
 *was* given.
 
+**Nov 25, 2026 — Olaf's proposal (from #ai-shit, msg
+1575317747141714011):** the draft worker should check whether a
+currently in-flight reply will likely cover what it is about to
+answer, for cases with two near-identical asks — check-then-stay-
+silent instead of drafting a duplicate. Concrete failure: Sean's
+"Hahaha, that's so bad" (laughing at the grey-text PDF, not a new
+request) got a second full rebuilt PDF, duplicating the fix already
+sent to Josh. Status: recorded, not yet implemented — fold the check
+into the fan-out rules (worker prompt / this section) when the
+re-draft path is next touched.
+
 Note the same-author case is narrower than it looks: same-author
 messages within 5s already fold into one queue item (burst
 coalescing, `stage_trigger`, `monitor.py:4644`), so two queue items
@@ -1069,6 +1080,17 @@ or latency line, no late re-wake after lease expiry; it sits in
 the monitor settled it as if answered and will never retry it. The
 settle reason was overwritten by the sweep sync, so the surviving
 records do not say which skip path dropped it. Open, not solved.
+**Follow-up (prep, Nov 25 10:13 PT — not yet deployed):** the
+overwrite mechanism itself is fixed in
+`bin/ledger-sweep-preserve-reason.patch` — the sweep now leaves a
+terminal ledger entry (e.g. a pre-send-recheck "skipped") alone and
+only writes "sweep sync" for a missing or non-terminal entry, so a
+deliberate skip can no longer be rewritten as a reply that never
+went out; regression test
+`PresendRecheck.test_sweep_keeps_the_skip_reason_of_a_dropped_draft`
+fails on the old code, passes on the new. That stops future drops
+from losing their reason; it does not explain what dropped run-A
+test 3 in the first place — that part is still open.
 
 **Aftermath — gate dropped Nov 25 07:09 PT on Olaf's call:** asked
 why ordering is needed at all, and on the answer (strictly, it

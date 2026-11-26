@@ -57,8 +57,9 @@ THREAD = str(BASE + 51000)
 
 
 def mkmsg(cid, author_id, content, n, reply_to=None, ref_msg=None,
-          bot=False, mention=False):
-    m = {"id": str(BASE + n), "channel_id": cid,
+          bot=False, mention=False, mid=None):
+    m = {"id": mid if mid is not None else str(BASE + n),
+         "channel_id": cid,
          "author": {"id": author_id, "username": f"user{author_id}",
                     "bot": bot},
          "content": content,
@@ -306,6 +307,40 @@ class PresendRecheck(unittest.TestCase):
         q = []
         mod.sweep_mentions(st, q, mod.CHANNELS)
         self.assertEqual(q, [])
+
+    def test_sweep_keeps_the_skip_reason_of_a_dropped_draft(self):
+        # A draft the pre-send recheck drops is ledgered "skipped" with
+        # its reason, and its id lands in replied_to (dedup: don't
+        # re-wake). The reconciliation sweep must not rewrite that
+        # record as "replied" / "sweep sync" — no reply went out, and
+        # the overwrite destroys the only record of why it was dropped
+        # (live: olafcord run-A test 3, 2026-11-25). The trigger needs
+        # a recent snowflake: the sweep only looks at messages inside
+        # its grace..max-age window (the fixed BASE+n ids are 2015-era
+        # and the sweep skips them unseen).
+        mod = H.load_monitor()
+        st = new_state(mod)
+        trigger = mkmsg(CHAN, "U1", "@Hex which one, red or blue?", 10,
+                        mention=True, mid=H.sf(600))
+        mod.record_history(st, CHAN, [trigger])
+        item = queue_trigger(mod, st, trigger)
+        mod.record_history(st, CHAN, [mkmsg(CHAN, "U1", "nvm", 11,
+                                            mid=H.sf(590))])
+        self._send(mod, st, item)
+        self.assertEqual(sent_texts(mod), [])
+        self.assertEqual(ledger(mod)[trigger["id"]]["status"], "skipped")
+        self.assertIn("retracted",
+                      ledger(mod)[trigger["id"]]["reason"])
+        self.assertIn(trigger["id"], st["replied_to"])
+        mod.api.msgs[CHAN] = [trigger]
+        mod.CHANNELS = {CHAN: chan()}
+        q = []
+        mod.sweep_mentions(st, q, mod.CHANNELS)
+        self.assertEqual(q, [])
+        ent = ledger(mod)[trigger["id"]]
+        self.assertEqual(ent["status"], "skipped",
+                         "sweep rewrote a deliberate skip as replied")
+        self.assertIn("retracted", ent["reason"])
 
 
 class CorrectedQuestionAnsweredOnce(unittest.TestCase):

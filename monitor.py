@@ -9233,7 +9233,18 @@ def sweep_mentions(state, queue, channels, dms=True):
             if age < SWEEP_GRACE_SECS or age > SWEEP_MAX_AGE_SECS:
                 continue
             if mid in replied:
-                if entries.get(mid, {}).get("status") != "replied":
+                # A terminal entry already explains the outcome: the
+                # pre-send recheck, a silent worker call, or a refused
+                # schedule settles as "skipped" while still landing the
+                # id in replied_to (dedup, so the sweep never re-wakes
+                # it). Overwriting that with "replied" / "sweep sync"
+                # would claim a reply that never went out and destroy
+                # the only record of why the draft was dropped (live:
+                # olafcord run-A test 3, 2026-11-25). Sync only a
+                # missing or non-terminal entry.
+                ent = entries.get(mid)
+                if ent is None \
+                        or ent.get("status") not in LEDGER_TERMINAL:
                     ledger_record(mid, "replied", "sweep sync", cid,
                                   author.get("username"),
                                   author_id=author.get("id"))

@@ -1,0 +1,137 @@
+diff --git a/DESIGN-phase2-parallel.md b/DESIGN-phase2-parallel.md
+index abfffec..a53f6c9 100644
+--- a/DESIGN-phase2-parallel.md
++++ b/DESIGN-phase2-parallel.md
+@@ -1069,6 +1069,17 @@ or latency line, no late re-wake after lease expiry; it sits in
+ the monitor settled it as if answered and will never retry it. The
+ settle reason was overwritten by the sweep sync, so the surviving
+ records do not say which skip path dropped it. Open, not solved.
++**Follow-up (prep, Nov 25 10:13 PT — not yet deployed):** the
++overwrite mechanism itself is fixed in
++`bin/ledger-sweep-preserve-reason.patch` — the sweep now leaves a
++terminal ledger entry (e.g. a pre-send-recheck "skipped") alone and
++only writes "sweep sync" for a missing or non-terminal entry, so a
++deliberate skip can no longer be rewritten as a reply that never
++went out; regression test
++`PresendRecheck.test_sweep_keeps_the_skip_reason_of_a_dropped_draft`
++fails on the old code, passes on the new. That stops future drops
++from losing their reason; it does not explain what dropped run-A
++test 3 in the first place — that part is still open.
+ 
+ **Aftermath — gate dropped Nov 25 07:09 PT on Olaf's call:** asked
+ why ordering is needed at all, and on the answer (strictly, it
+diff --git a/bin/reapply-local-patches.sh b/bin/reapply-local-patches.sh
+index 362e019..e08eb65 100755
+--- a/bin/reapply-local-patches.sh
++++ b/bin/reapply-local-patches.sh
+@@ -109,6 +109,18 @@
+ #    classes removed; the other gate-touched tests reverted).
+ #    Apply AFTER seq-ordering-gate.patch (generated against that
+ #    tree).
++#  - ledger-sweep-preserve-reason.patch (2026-11-25, Hex prep): the
++#    reconciliation sweep rewrote a terminal ledger entry ("skipped"
++#    with its reason — a pre-send-recheck drop, a silent worker call,
++#    a refused schedule) as "replied" / "sweep sync" whenever the id
++#    sat in replied_to (dedup), claiming a reply that never went out
++#    and destroying the only record of why the draft was dropped
++#    (live: olafcord run-A test 3, 2026-11-25). The sweep now leaves
++#    terminal entries alone and only syncs a missing or non-terminal
++#    one. Regression test in
++#    tests/monitorfixes/test_context_presend.py.
++#    Apply AFTER drop-ordering-gate.patch (generated against that
++#    tree).
+ #
+ # Usage:
+ #   bin/reapply-local-patches.sh          # apply any missing patch, report
+@@ -189,6 +201,10 @@ check_patch "drop-ordering-gate.patch" \
+   "Ordering gate dropped 2026-11-25" \
+   "$DIR/monitor.py"
+ 
++check_patch "ledger-sweep-preserve-reason.patch" \
++  "A terminal entry already explains the outcome" \
++  "$DIR/monitor.py"
++
+ if [ "$CHECK_ONLY" = "1" ]; then
+   # Live-monitor proxy check (read-only): a live monitor on the wrong
+   # proxy keeps erroring on every REST poll with a fresh heartbeat.
+diff --git a/monitor.py b/monitor.py
+index c984cc6..89f5aa1 100755
+--- a/monitor.py
++++ b/monitor.py
+@@ -9233,7 +9233,18 @@ def sweep_mentions(state, queue, channels, dms=True):
+             if age < SWEEP_GRACE_SECS or age > SWEEP_MAX_AGE_SECS:
+                 continue
+             if mid in replied:
+-                if entries.get(mid, {}).get("status") != "replied":
++                # A terminal entry already explains the outcome: the
++                # pre-send recheck, a silent worker call, or a refused
++                # schedule settles as "skipped" while still landing the
++                # id in replied_to (dedup, so the sweep never re-wakes
++                # it). Overwriting that with "replied" / "sweep sync"
++                # would claim a reply that never went out and destroy
++                # the only record of why the draft was dropped (live:
++                # olafcord run-A test 3, 2026-11-25). Sync only a
++                # missing or non-terminal entry.
++                ent = entries.get(mid)
++                if ent is None \
++                        or ent.get("status") not in LEDGER_TERMINAL:
+                     ledger_record(mid, "replied", "sweep sync", cid,
+                                   author.get("username"),
+                                   author_id=author.get("id"))
+diff --git a/tests/monitorfixes/test_context_presend.py b/tests/monitorfixes/test_context_presend.py
+index 0e05904..5056c43 100644
+--- a/tests/monitorfixes/test_context_presend.py
++++ b/tests/monitorfixes/test_context_presend.py
+@@ -57,8 +57,9 @@ THREAD = str(BASE + 51000)
+ 
+ 
+ def mkmsg(cid, author_id, content, n, reply_to=None, ref_msg=None,
+-          bot=False, mention=False):
+-    m = {"id": str(BASE + n), "channel_id": cid,
++          bot=False, mention=False, mid=None):
++    m = {"id": mid if mid is not None else str(BASE + n),
++         "channel_id": cid,
+          "author": {"id": author_id, "username": f"user{author_id}",
+                     "bot": bot},
+          "content": content,
+@@ -307,6 +308,40 @@ class PresendRecheck(unittest.TestCase):
+         mod.sweep_mentions(st, q, mod.CHANNELS)
+         self.assertEqual(q, [])
+ 
++    def test_sweep_keeps_the_skip_reason_of_a_dropped_draft(self):
++        # A draft the pre-send recheck drops is ledgered "skipped" with
++        # its reason, and its id lands in replied_to (dedup: don't
++        # re-wake). The reconciliation sweep must not rewrite that
++        # record as "replied" / "sweep sync" — no reply went out, and
++        # the overwrite destroys the only record of why it was dropped
++        # (live: olafcord run-A test 3, 2026-11-25). The trigger needs
++        # a recent snowflake: the sweep only looks at messages inside
++        # its grace..max-age window (the fixed BASE+n ids are 2015-era
++        # and the sweep skips them unseen).
++        mod = H.load_monitor()
++        st = new_state(mod)
++        trigger = mkmsg(CHAN, "U1", "@Hex which one, red or blue?", 10,
++                        mention=True, mid=H.sf(600))
++        mod.record_history(st, CHAN, [trigger])
++        item = queue_trigger(mod, st, trigger)
++        mod.record_history(st, CHAN, [mkmsg(CHAN, "U1", "nvm", 11,
++                                            mid=H.sf(590))])
++        self._send(mod, st, item)
++        self.assertEqual(sent_texts(mod), [])
++        self.assertEqual(ledger(mod)[trigger["id"]]["status"], "skipped")
++        self.assertIn("retracted",
++                      ledger(mod)[trigger["id"]]["reason"])
++        self.assertIn(trigger["id"], st["replied_to"])
++        mod.api.msgs[CHAN] = [trigger]
++        mod.CHANNELS = {CHAN: chan()}
++        q = []
++        mod.sweep_mentions(st, q, mod.CHANNELS)
++        self.assertEqual(q, [])
++        ent = ledger(mod)[trigger["id"]]
++        self.assertEqual(ent["status"], "skipped",
++                         "sweep rewrote a deliberate skip as replied")
++        self.assertIn("retracted", ent["reason"])
++
+ 
+ class CorrectedQuestionAnsweredOnce(unittest.TestCase):
+     """Dot's acceptance test, offline: a long setup, a few
