@@ -141,6 +141,19 @@
 #    tests/monitorfixes/test_worker_tools.py.
 #    Apply AFTER worker-shell-access.patch (generated against that
 #    tree).
+#  - inflight-pre-draft-check.patch (2026-11-25, Olaf): before drafting,
+#    the worker checks its item's `inflight` list — the other open
+#    items in the same channel another chat is already drafting a
+#    reply to (trigger text clipped to 300 characters, author, seq,
+#    lease age) — and stays silent when an in-flight reply already
+#    covers it, instead of duplicating a fix already in flight (live:
+#    Sean's "that's so bad" got a full rebuilt PDF, 2026-11-25). The
+#    hook builds the list from the open queue and the shared leases;
+#    the IN-FLIGHT rule is narrow (mere co-presence never silences).
+#    Tests in tests/monitorfixes/test_parallel_phase2.py (HookInflight)
+#    and tests/monitorfixes/test_worker_tools.py.
+#    Apply AFTER facebook-share-links.patch (generated against that
+#    tree).
 #
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
@@ -231,6 +244,10 @@ check_patch "worker-shell-access.patch" \
 
 check_patch "facebook-share-links.patch" \
   "=== SEAM: LINKS ===" \
+  "$DIR/worker-prompt.template.md"
+
+check_patch "inflight-pre-draft-check.patch" \
+  "IN-FLIGHT" \
   "$DIR/worker-prompt.template.md"
 
 if [ "$CHECK_ONLY" = "1" ]; then

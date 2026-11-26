@@ -1,5 +1,7 @@
 """Loosened draft-worker tools: web, identity, memory files, shell,
-failed-fetch rule and platform share links.
+failed-fetch rule and platform share links, and the pre-draft
+in-flight check (a worker stays silent instead of duplicating a
+reply already in flight).
 
 Template: the rendered prompt carries the WEB, LINKS, MEMORY and
 SHELL seams, the PERSONA seam names the payload `identity`, and the
@@ -106,6 +108,24 @@ class RenderedPrompt(unittest.TestCase):
         self.assertIn("never rewrite history", body)
         self.assertIn("The `remember` flow (REMEMBERING) still stands",
                       body)
+
+    def test_inflight_rule(self):
+        # The pre-draft check lives in JUDGMENT, next to the stay-silent
+        # rule; step 1 points at it instead of telling the worker to
+        # draft as if it were the only reply.
+        body = seam(self.text, "CLASSIFICATION / JUDGMENT")
+        self.assertIn("IN-FLIGHT: before drafting, compare your item "
+                      "against its `inflight`\n  list", body)
+        self.assertIn("already covers your item — it answers the same\n"
+                      "  question", body)
+        self.assertIn("write a `silent` item and draft\n  nothing", body)
+        self.assertIn("Mere co-presence in the same channel is never "
+                      "a\n  reason to stay silent", body)
+        self.assertIn("canonical stay-silent case; two different "
+                      "questions in\n  one burst of mentions is the "
+                      "canonical answer-both case", body)
+        self.assertIn("check each item's `inflight` list first "
+                      "(IN-FLIGHT, in\n   JUDGMENT)", self.text)
 
     def test_shell_seam_rules(self):
         body = seam(self.text, "SHELL")

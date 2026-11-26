@@ -2,7 +2,11 @@
 for tracing only — the send-side ordering gate was dropped
 2026-11-25 on Olaf's call, so replies send in completion order),
 the sibling-bot-answer telemetry counter (#8), and the re-wake fix
-(claim-assign `mine`/`new` + the hook's wake-only-for-new rule).
+(claim-assign `mine`/`new` + the hook's wake-only-for-new rule), and
+the pre-draft in-flight check (each wake item carries `inflight`:
+same-channel open items another chat is already drafting a reply
+to, so the worker stays silent instead of duplicating a fix
+already in flight).
 
 Monitor tests run in-process (monitor_harness); claim-assign and hook
 tests run the real scripts against fixtures. MUT_DIR = the package
@@ -308,7 +312,9 @@ class ClaimAssignRewake(unittest.TestCase):
         self.assertTrue(out["leases"]["woken"]["m1"]["woken"])
 
 
-# -- re-wake fix: hook fixtures (stub runtime, scratch package dir) --------
+# -- hook fixtures (stub runtime, scratch package dir) --------------
+# Shared by HookRewake and HookInflight: both run the real hook
+# against fixtures.
 
 HOOK = os.path.join(MUT_DIR, "hooks", "mention-watch.sh")
 
@@ -355,7 +361,7 @@ def hook_engine_on():
             "parallel_global": 3, "parallel_per_channel": 3}
 
 
-class HookRewake(unittest.TestCase):
+class HookFixture(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.mkdtemp(prefix="hook-rewake-")
         os.makedirs(f"{self.scratch}/bin")
@@ -377,7 +383,7 @@ class HookRewake(unittest.TestCase):
         shutil.rmtree(self.scratch, ignore_errors=True)
 
     def setup(self, engine=None, leases=None, queue=(), outbox=(),
-              nonces=None, dm_nonces=None):
+              nonces=None, dm_nonces=None, cmd_nonces=None):
         cfg = {"owners": ["1272616058678808617"], "persona": "persona.md"}
         if engine is not None:
             cfg["engine"] = engine
@@ -392,6 +398,9 @@ class HookRewake(unittest.TestCase):
         if dm_nonces is not None:
             with open(f"{self.scratch}/owner_dm_nonces.json", "w") as f:
                 json.dump(dm_nonces, f)
+        if cmd_nonces is not None:
+            with open(f"{self.scratch}/owner_items.json", "w") as f:
+                json.dump(cmd_nonces, f)
         if leases is not None:
             with open(f"{self.scratch}/worker-leases.json", "w") as f:
                 json.dump(leases, f)
@@ -422,6 +431,10 @@ class HookRewake(unittest.TestCase):
             leases = json.load(open(lp))
         return {"rc": p.returncode, "outcome": outcome, "wake": wake,
                 "leases": leases, "stderr": p.stderr.decode()[-500:]}
+
+
+class HookRewake(HookFixture):
+    """Re-wake fix: a leased item is never re-woken on the next poll."""
 
     def test_leased_item_does_not_rewake_on_next_poll(self):
         m1 = hook_item("m1")
@@ -490,6 +503,125 @@ class HookRewake(unittest.TestCase):
                         r1["outcome"] + r1["stderr"])
         self.assertEqual([i["message_id"] for i in r1["wake"]["items"]],
                          ["m9"])
+
+
+class HookInflight(HookFixture):
+    """Pre-draft in-flight check: each wake item carries `inflight` —
+    the other open items in the same channel another chat is already
+    drafting a reply to — so the worker can stay silent instead of
+    duplicating a fix already in flight (the Sean incident:
+    a reaction to a fix in flight got a full rebuilt PDF)."""
+
+    def test_inflight_lists_same_channel_items(self):
+        # m1 is mid-draft in chat 1 (live lease) when m2 arrives in
+        # the same channel: chat 0's wake for m2 carries m1's trigger
+        # (clipped), author, seq and lease age.
+        m1 = hook_item("m1", channel=CHAN, author="sean",
+                       content="x" * 400, seq=4)
+        m2 = hook_item("m2", channel=CHAN)
+        leases = hook_leases3()
+        leases["woken"] = {"m1": {"chat": 1, "at": hook_now() - 30,
+                                  "woken": True}}
+        self.setup(engine=hook_engine_on(), leases=leases,
+                   queue=[m1, m2], nonces={"m1": "nonce-1",
+                                          "m2": "nonce-2"})
+        r = self.run_hook()
+        self.assertTrue(r["outcome"].startswith("WAKE"),
+                        r["outcome"] + r["stderr"])
+        self.assertEqual([i["message_id"] for i in r["wake"]["items"]],
+                         ["m2"])
+        got = r["wake"]["items"][0]["inflight"]
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["message_id"], "m1")
+        self.assertEqual(got[0]["seq"], 4)
+        self.assertEqual(got[0]["author"], "sean")
+        self.assertEqual(got[0]["text"], "x" * 300,
+                         "trigger text is clipped to 300 characters")
+        self.assertTrue(20 <= got[0]["lease_age_secs"] <= 300, got[0])
+
+    def test_inflight_excludes_other_channels(self):
+        m1 = hook_item("m1", channel=CHAN)
+        m2 = hook_item("m2", channel=CHAN2)
+        leases = hook_leases3()
+        leases["woken"] = {"m1": {"chat": 1, "at": hook_now(),
+                                  "woken": True}}
+        self.setup(engine=hook_engine_on(), leases=leases,
+                   queue=[m1, m2], nonces={"m1": "nonce-1",
+                                          "m2": "nonce-2"})
+        r = self.run_hook()
+        self.assertTrue(r["outcome"].startswith("WAKE"),
+                        r["outcome"] + r["stderr"])
+        self.assertEqual([i["message_id"] for i in r["wake"]["items"]],
+                         ["m2"])
+        self.assertEqual(r["wake"]["items"][0]["inflight"], [])
+
+    def test_inflight_excludes_settled_items(self):
+        # m1 has a live lease to chat 1 but was already answered (a
+        # valid outbox entry): it left `open`, so it is not
+        # in-flight for m2.
+        m1 = hook_item("m1", channel=CHAN)
+        m2 = hook_item("m2", channel=CHAN)
+        leases = hook_leases3()
+        leases["woken"] = {"m1": {"chat": 1, "at": hook_now(),
+                                  "woken": True}}
+        outbox = [{"item": "m1", "reply_to": "m1",
+                   "reply_nonce": "nonce-1"}]
+        self.setup(engine=hook_engine_on(), leases=leases,
+                   queue=[m1, m2], outbox=outbox,
+                   nonces={"m1": "nonce-1", "m2": "nonce-2"})
+        r = self.run_hook()
+        self.assertTrue(r["outcome"].startswith("WAKE"),
+                        r["outcome"] + r["stderr"])
+        self.assertEqual([i["message_id"] for i in r["wake"]["items"]],
+                         ["m2"])
+        self.assertEqual(r["wake"]["items"][0]["inflight"], [])
+
+    def test_inflight_excludes_expired_leases(self):
+        # a2/a3 are mid-draft in chats 1/2; m4's lease expired (its
+        # worker died, it waits to be re-handed); m5 is an owner's
+        # item, so it wakes alone and is claimed despite the channel
+        # already having in-flight work. Only the live leases count.
+        a2 = hook_item("a2", channel=CHAN)
+        a3 = hook_item("a3", channel=CHAN)
+        m4 = hook_item("m4", channel=CHAN)
+        m5 = hook_item("m5", channel=CHAN, owner_command=True)
+        leases = hook_leases3()
+        leases["woken"] = {
+            "a2": {"chat": 1, "at": hook_now() - 30, "woken": True},
+            "a3": {"chat": 2, "at": hook_now() - 30, "woken": True},
+            "m4": {"chat": 1, "at": hook_now() - 601, "woken": True}}
+        self.setup(engine=hook_engine_on(), leases=leases,
+                   queue=[a2, a3, m4, m5],
+                   nonces={"a2": "n-a2", "a3": "n-a3", "m4": "n-m4",
+                           "m5": "n-m5"},
+                   cmd_nonces={"m5": "cmd-nonce-5"})
+        r = self.run_hook()
+        self.assertTrue(r["outcome"].startswith("WAKE"),
+                        r["outcome"] + r["stderr"])
+        self.assertEqual([i["message_id"] for i in r["wake"]["items"]],
+                         ["m5"])
+        got = r["wake"]["items"][0]["inflight"]
+        self.assertEqual({g["message_id"] for g in got}, {"a2", "a3"},
+                         "live leases count; the expired one does not")
+
+    def test_same_wake_siblings_are_not_inflight(self):
+        # Fan-out off: both items land in one wake for chat 0. Each
+        # already sees the other as an `item`, so neither lists it
+        # as in-flight.
+        m1 = hook_item("m1", channel=CHAN)
+        m2 = hook_item("m2", channel=CHAN)
+        self.setup(engine=None, leases=hook_leases3(),
+                   queue=[m1, m2], nonces={"m1": "nonce-1",
+                                          "m2": "nonce-2"})
+        r = self.run_hook()
+        self.assertTrue(r["outcome"].startswith("WAKE"),
+                        r["outcome"] + r["stderr"])
+        self.assertEqual([i["message_id"] for i in r["wake"]["items"]],
+                         ["m1", "m2"])
+        for item in r["wake"]["items"]:
+            self.assertEqual(item["inflight"], [],
+                             "a sibling in the same wake is not "
+                             "in-flight for its neighbour")
 
 
 if __name__ == "__main__":

@@ -41,7 +41,17 @@ with its lease refreshed from the wake.
 
 The payload is `{count, persona, identity, items}`: each item is the queue item
 without `guild_id`, `timestamp`, `queued_at` or fields a plugin added,
-plus its per-channel `seq` and the nonces below. `persona` is the
+plus its per-channel `seq` and the nonces below. Each item also
+carries `inflight`: the other open items in the same channel with a
+live lease naming another worker chat — `[{message_id, seq, author,
+text, lease_age_secs}]`, trigger text clipped to 300 characters —
+so the worker can stay silent instead of duplicating a fix already
+in flight (IN-FLIGHT in the worker prompt). Same channel only;
+items in this wake are excluded (their leases name this chat, and
+the worker already sees them as `items`), as are settled items
+(they left the queue) and expired leases. `lease_age_secs` is
+context, not a decision input: an expired lease's item is re-handed
+and answered on its own, so a covered item stays silent either way. `persona` is the
 bot's per-install persona text, read fresh on every wake (null when
 unreadable, and the worker then reads the file itself). `identity`
 is the owner's `~/IDENTITY.md`, read fresh on every wake the same
@@ -115,6 +125,7 @@ an item no longer in the queue is refused. Item fields:
 | `unviewable` | Attachments that could not be made viewable |
 | `history` | Context before the trigger: the parent chain first (marked `"parent": true`), then recent turns inside a ~2k-token budget (estimated at 4 chars/token), preferring the people in this conversation. Text is full where the archive has it, fence-safe capped at 1500 chars per message, else the stored 300-character clip: `[{id, author, author_id, bot, webhook?, display?, reply_to?, parent?, text, ts}]` |
 | `history_tokens` | Estimated tokens in `history` (the ~2k budget; the parent chain may push a little past it, never the fill) |
+| `inflight` | Other open items in the same channel with a live lease naming another worker chat: `[{message_id, seq, author, text, lease_age_secs}]`, trigger text clipped to 300 characters; `[]` when none (IN-FLIGHT) |
 | `scratchpad` | The channel's shared notes plus the participating persons' notes in this guild, privacy-filtered by this channel's `privacy.memory` level; DMs carry `{"channel": [], "people": []}`: `{"channel": [{id, text, kind, sources, author, author_id, created, expires, pinned}], "people": [{person_id, name, entries: [...]}]}` (Scratchpads) |
 | `may_generate` | Generation permission (Generation) |
 | `owner_command` | True only when stamped from an owner's verified id (Owner commands) |
@@ -219,7 +230,13 @@ may be mid-write), then moved to the rejected file whole.
   sibling's reply landed while it was queued, the monitor counts
   `sibling_answered`: the earlier reply may already have answered
   this item's premise, and the count is the evidence for a future
-  re-draft path.
+  re-draft path. The pre-draft in-flight check (IN-FLIGHT) is the
+  earlier catch for the same failure: the worker stays silent before
+  drafting when an in-flight reply already covers its item. It does
+  not replace the counter — the counter covers a reply that landed
+  after the wake was built, which no wake-time list can see — and
+  the pre-send recheck stays the send-time catch for what arrived
+  while drafting (human messages only).
 - **No duplicates**: every part carries a nonce derived from the reply,
   with Discord's `enforce_nonce`, so a retry after an ambiguous failure
   returns the existing message. Failed sends retry with growing gaps

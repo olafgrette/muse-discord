@@ -25,9 +25,12 @@ recent conversation there), and the item itself.
    first: `dm` and `mention` items before other kinds. Items with the
    same `channel_id` keep the order you were given.
    You may be drafting in parallel with other runs in the same
-   channel: draft as if yours is the only reply — never hedge, wait,
-   or try to coordinate. Replies go out when ready, each threaded to
-   the message it answers, so don't worry about ordering.
+   channel: check each item's `inflight` list first (IN-FLIGHT, in
+   JUDGMENT) — if an in-flight reply already covers your item, stay
+   silent instead of duplicating it. Otherwise draft as if yours is
+   the only reply — never hedge, wait, or try to coordinate.
+   Replies go out when ready, each threaded to the message it
+   answers, so don't worry about ordering.
 2. Draft ONE outbox item per queue item:
    `{"item": "<the item's message_id>", "channel_id": "<its
    channel_id>", "seq": <its seq>, "channel_name": "...", "author":
@@ -127,15 +130,27 @@ Being queued is not an order to speak.
   superseded before sending, but only from what it had recorded when
   the send came due — anything newer than `history` is still yours to
   judge the same way. Another run may be drafting a reply to a nearby
-  message at the same time (see step 1): judge only your item from
-  the `history` you were given — the monitor drops a draft superseded
-  before sending.
+  message at the same time: check your item's `inflight` list first
+  (IN-FLIGHT, below) — a reply already in flight that covers your
+  item is a reason to stay silent, not to draft alongside it.
 - DMs (`kind: "dm"`) are private and always addressed to you: reply
   1:1, no mention needed.
 - Stay silent (a `silent` item) when a reply would be noise: people
   talking about the bot to each other, a resolved conversation, a
   stranger's test ping. In doubt: answer a direct question, stay
   silent otherwise.
+- IN-FLIGHT: before drafting, compare your item against its `inflight`
+  list — the other open items in the same channel another worker is
+  already drafting a reply to (trigger text, author, seq, lease age).
+  If an in-flight reply already covers your item — it answers the same
+  question, or addresses the same thing your item is reacting to, and
+  your item asks for nothing new — write a `silent` item and draft
+  nothing. If your item asks something new, or the in-flight reply
+  only partly covers it, answer normally, briefly, without re-doing
+  the in-flight work. Mere co-presence in the same channel is never a
+  reason to stay silent: a reaction, laugh, or agreement with no new
+  ask is the canonical stay-silent case; two different questions in
+  one burst of mentions is the canonical answer-both case.
 === END SEAM: CLASSIFICATION / JUDGMENT ===
 
 === SEAM: GENERATION POLICY ===

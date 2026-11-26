@@ -23,7 +23,11 @@
 #   reply_nonce goes only to the wake holding its lease (PROTOCOL.md).
 # - The payload carries the items, the persona text, and the
 #   identity text (~/IDENTITY.md), so the worker's happy path is one
-#   append per item.
+#   append per item. Each item also carries `inflight`: the other
+#   open items in the same channel with a live lease naming another
+#   chat — a worker there is drafting (or about to draft) a reply to
+#   them — so the worker can stay silent instead of duplicating a
+#   fix already in flight (IN-FLIGHT in the worker prompt).
 # - Monitor liveness: when the monitor process is gone (the VM was
 #   replaced, say), it starts `watchdog.sh --from-hook` fully detached,
 #   with a backoff in the shared lease file (at once, then after 1, 2
@@ -650,5 +654,40 @@ else
     identity_args=(--argjson identity null)
 fi
 
-payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" "${identity_args[@]}" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" '{count: length, persona: $persona, identity: $identity, items: [.[] | {message_id, seq, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
+# In-flight items, per wake item: the other open items in the same
+# channel with a live lease naming another chat — a worker there is
+# drafting (or about to draft) a reply to them. The worker compares
+# its own item against this list before drafting (IN-FLIGHT in the
+# worker prompt) and stays silent when an in-flight reply already
+# covers it. Same channel only; cross-channel in-flight is out of
+# scope. Items in this wake need no listing (their leases name this
+# chat, so the chat filter drops them, and the worker already sees
+# them as `items`); settled items are already out of `open`, and
+# expired leases are excluded. Trigger text is clipped to 300
+# characters, like the history clips; `lease_age_secs` is context
+# (a fresh draft is seconds old), not a decision input — an expired
+# lease's item is re-handed and answered on its own, so a covered
+# item stays silent either way.
+inflight=$(printf '%s' "$due" | jq -c --argjson open "$open" \
+    --argjson w "$(printf '%s' "$new_leases" | jq -c '.woken // {}')" \
+    --argjson now "$now" --argjson lease "$LEASE_SECS" \
+    --argjson my_index "$HOOK_INDEX" \
+    '([.[] | . as $item | {key: (.message_id | tostring),
+        value: [$open[] | objects
+            | select(.message_id != $item.message_id)
+            | select((.channel_id | tostring)
+                == ($item.channel_id | tostring))
+            | ($w[.message_id | tostring]) as $e
+            | select($e != null)
+            | (($e | if type == "object" then (.at // 0)
+                else (. // 0) end)) as $at
+            | select(($at + $lease) > $now)
+            | select((($e | if type == "object" then (.chat // -1)
+                else -1 end)) != $my_index)
+            | {message_id, seq, author,
+               text: ((.content // "") | .[0:300]),
+               lease_age_secs: ($now - $at)}]}]
+     | from_entries)')
+
+payload=$(printf '%s' "$due" | jq -c "${persona_args[@]}" "${identity_args[@]}" --argjson nonces "$nonces" --argjson cmds "$cmds" --argjson rn "$reply_nonces" --argjson inflight "$inflight" '{count: length, persona: $persona, identity: $identity, items: [.[] | {message_id, seq, channel_id, channel_name, kind, author, author_id, content, media, documents, unviewable, history, may_generate, owner_command, reply_to, burst, burst_fragments, from_bot, bot_turns, participants, follow_up, settings, watches, reminder, proactive} + {inflight: ($inflight[.message_id | tostring] // [])} + (if $nonces[.message_id] then {owner_dm_nonce: $nonces[.message_id]} else {} end) + (if .owner_command == true and $cmds[.message_id] then {owner_command_nonce: $cmds[.message_id]} else {} end) + (if $rn[.message_id] then {reply_nonce: $rn[.message_id]} else {} end)]}')
 wake "muse-discord mentions pending" "$payload"
