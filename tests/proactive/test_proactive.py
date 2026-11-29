@@ -33,6 +33,19 @@ DM_U1 = "400000000000000079"
 DM_U2 = "400000000000000080"
 OWNER_DM = "4" + OWNER[1:]          # what the fake API opens for OWNER
 HOOK = os.path.join(MUT_DIR, "hooks", "mention-watch.sh")
+
+
+def _link_claim_assign(pkg):
+    """The real hook claims via bin/claim-assign.py under
+    MUSE_DISCORD_DIR; a scratch state dir carries only JSON, so link the
+    tree's copy in (same pattern as test_parallel_phase2 and
+    test_worker_tools). Without it the hook's claim step fails and it
+    stays silent, so a wake test sees None instead of the items."""
+    bindir = os.path.join(pkg, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    dst = os.path.join(bindir, "claim-assign.py")
+    if not os.path.exists(dst):
+        os.symlink(os.path.join(MUT_DIR, "bin", "claim-assign.py"), dst)
 HOUR = 3600
 
 BASE = f"""version: 1
@@ -620,6 +633,7 @@ class K1BatchedOptIn(Base):
                                 "this batch add proactive opt-in",
                             mention=True), dm=False, guild=G1)
         self.m.reply_nonces_write(self.st)
+        _link_claim_assign(self.m.tmp)
         d = scratch("muse-k1-")
         env = dict(os.environ, HATCH_HOOK_RUNTIME=HOOK_RUNTIME,
                    HOOK_STATE=os.path.join(d, "hookstate.json"),
@@ -824,6 +838,7 @@ class Hook(unittest.TestCase):
         d = scratch("muse-hook-pro-")
         pkg = os.path.join(d, "pkg")
         os.makedirs(pkg)
+        _link_claim_assign(pkg)
         env = dict(os.environ, HATCH_HOOK_RUNTIME=HOOK_RUNTIME,
                    HOOK_STATE=os.path.join(d, "hookstate.json"),
                    MUSE_DISCORD_DIR=pkg,
@@ -841,6 +856,23 @@ class Hook(unittest.TestCase):
             if not lines or not lines[0].startswith("WAKE:"):
                 return None
             return json.loads(lines[1])
+
+        def reset_woken():
+            # Post-fanout (#5) the hook's already-woken memory lives in
+            # the shared leases file's .woken map (which doubles as the
+            # live-lease map), not the hook-state file the hook no
+            # longer writes: clear it so the next phase starts fresh.
+            # The old os.remove(HOOK_STATE) reset died with the fanout
+            # change — the file is never created, so removing it raises.
+            path = os.path.join(pkg, "worker-leases.json")
+            try:
+                with open(path) as f:
+                    leases = json.load(f)
+            except OSError:
+                return
+            leases["woken"] = {}
+            with open(path, "w") as f:
+                json.dump(leases, f)
 
         slot = {"message_id": "7", "kind": "proactive", "channel_id": None,
                 "queued_at": time.time(), "proactive": {"targets": []}}
@@ -871,7 +903,7 @@ class Hook(unittest.TestCase):
         self.assertNotIn(nonce, json.dumps(p))
         # Never in one run with the bot's notices to an owner (a reminder
         # firing in their DM): the slot alone first, then the notice.
-        os.remove(env["HOOK_STATE"])
+        reset_woken()
         notice = {"message_id": "3", "kind": "reminder", "channel_id": "8",
                   "settings": {"where": "dm", "speaker": "owner"}}
         write("owner_dm_nonces.json", {"3": odm})
@@ -880,12 +912,12 @@ class Hook(unittest.TestCase):
         self.assertEqual([(i["message_id"], i.get("owner_dm_nonce"))
                           for i in wake()["items"]], [("3", odm)])
         # A forged answer (no nonce) does not hide the slot from its wake.
-        os.remove(env["HOOK_STATE"])
+        reset_woken()
         write("reply_queue.json", [slot])
         write("reply_outbox.json", [{"item": "7", "silent": True}])
         self.assertEqual([i["message_id"] for i in wake()["items"]], ["7"])
         # Its real answer (the slot nonce, no reply_nonce) does.
-        os.remove(env["HOOK_STATE"])
+        reset_woken()
         write("reply_outbox.json", [{"item": "7", "silent": True,
                                      "owner_dm_nonce": nonce}])
         self.assertIsNone(wake())
