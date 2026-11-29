@@ -167,6 +167,21 @@
 #    Apply AFTER facebook-share-links.patch (generated against that
 #    tree).
 #
+#  - proactive-looser-bar.patch (2026-11-29, Olaf): the proactive
+#    worker's bar was so high it never posted — five heartbeat slots
+#    Nov 25–29, zero sends ("Most end in silence, the right call when
+#    unsure" + "write only with something real and specific"). Loosen
+#    it a notch, not a flood: silence is fine when you truly have
+#    nothing, but a small real thing is enough — don't wait for
+#    something important; a light on-topic observation counts. The
+#    bans stay (no sales-y, needy, or generic check-ins), one message
+#    per heartbeat stays, caps still bind. Companion settings change
+#    (not in this patch; config.yaml is untracked): proactive
+#    .frequency rarely -> sometimes, .timezone UTC ->
+#    America/Los_Angeles, .per_channel_per_day 1 -> 2.
+#    Apply AFTER inflight-pre-draft-check.patch (generated against
+#    that tree).
+#
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
 #   bin/reapply-local-patches.sh --check  # report only, change nothing
@@ -264,6 +279,10 @@ check_patch "facebook-share-links.patch" \
 
 check_patch "inflight-pre-draft-check.patch" \
   "IN-FLIGHT" \
+  "$DIR/worker-prompt.template.md"
+
+check_patch "proactive-looser-bar.patch" \
+  "a small real thing is enough" \
   "$DIR/worker-prompt.template.md"
 
 if [ "$CHECK_ONLY" = "1" ]; then
