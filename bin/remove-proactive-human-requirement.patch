@@ -1,0 +1,54 @@
+diff --git a/proactive.py b/proactive.py
+index 655b51f..c4250f2 100644
+--- a/proactive.py
++++ b/proactive.py
+@@ -467,7 +467,15 @@ class Proactive:
+         or None (a channel the bot reads and may post in, not a thread,
+         proactive on, replies not off or paused there, an owner in the
+         server, quiet for ACTIVE_SECS, the bot not the last to speak,
+-        within the caps)."""
++        within the caps). LOCAL CHANGE 2026-12-02 (Olaf): no human
++        requirement — a bot-only channel is eligible too. With no human
++        in the history, the latest message of any kind is the activity
++        marker: recent bot chatter still counts as "a conversation is
++        going on", and the bot must not be the latest speaker. The
++        answered check keeps its meaning: other bots, feeds and
++        webhooks are not people, so a bot-only post counts as
++        unanswered until a human speaks there or someone reacts to it.
++        The per-channel-per-day cap still binds."""
+         m = self.m
+         info = m.CHANNELS.get(cid)
+         if not info or info.get("thread") or info.get("can_send") is not True:
+@@ -487,14 +495,25 @@ class Proactive:
+             return "per channel per day cap"
+         hist = self.history(state, cid)
+         humans = [snowflake_ts(h.get("id")) for h in hist if self.human(h)]
+-        if not humans:
+-            return "no one is known to talk there"
+-        last_h = max(humans)
+         own = [snowflake_ts(h.get("id")) for h in hist if self.is_bot_msg(h)]
+-        if own and max(own) > last_h:
+-            return "the bot spoke last there"
+-        if now - last_h < ACTIVE_SECS:
+-            return "a conversation is going on"
++        if humans:
++            last_h = max(humans)
++            if own and max(own) > last_h:
++                return "the bot spoke last there"
++            if now - last_h < ACTIVE_SECS:
++                return "a conversation is going on"
++        else:
++            # No human has posted here: the latest message of any kind
++            # is the activity marker, and the bot must not be the
++            # latest speaker (another bot speaking after it clears
++            # that; the answered check below still throttles repeats).
++            latest = max([snowflake_ts(h.get("id")) for h in hist]
++                         or [0])
++            if own and latest and max(own) >= latest:
++                return "the bot spoke last there"
++            if latest and now - latest < ACTIVE_SECS:
++                return "a conversation is going on"
++            last_h = 0
+         mine = self.sent_to("channel_id", cid, 0)
+         if mine:
+             # Answered: a person wrote there since (other bots, feeds and

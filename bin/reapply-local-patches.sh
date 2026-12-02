@@ -182,6 +182,24 @@
 #    Apply AFTER inflight-pre-draft-check.patch (generated against
 #    that tree).
 #
+#  - remove-proactive-human-requirement.patch (2026-12-02, Olaf):
+#    proactive never reached bot-only channels because
+#    channel_problem() refused any channel with no human in its
+#    history ("no one is known to talk there") — so Muse Agent
+#    #agents could never be a target. Drop that gate: with no human
+#    in the history, the latest message of any kind is the activity
+#    marker (recent bot chatter still counts as "a conversation is
+#    going on", and the bot must not be the latest speaker), and the
+#    answered check keeps its meaning (other bots are not people, so
+#    a bot-only post counts as unanswered until a human speaks there
+#    or someone reacts). Every other guard stays: postable channel,
+#    owner in server, proactive on, replies not off, total and
+#    per-channel-per-day caps, quiet for ACTIVE_SECS. Human channels
+#    behave exactly as before. Regression tests in
+#    tests/proactive/test_proactive.py (committed, not in the patch).
+#    Apply AFTER proactive-looser-bar.patch (generated against that
+#    tree).
+#
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
 #   bin/reapply-local-patches.sh --check  # report only, change nothing
@@ -284,6 +302,10 @@ check_patch "inflight-pre-draft-check.patch" \
 check_patch "proactive-looser-bar.patch" \
   "a small real thing is enough" \
   "$DIR/worker-prompt.template.md"
+
+check_patch "remove-proactive-human-requirement.patch" \
+  "a bot-only channel is eligible too" \
+  "$DIR/proactive.py"
 
 if [ "$CHECK_ONLY" = "1" ]; then
   # Live-monitor proxy check (read-only): a live monitor on the wrong

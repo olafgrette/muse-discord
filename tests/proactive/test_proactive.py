@@ -345,6 +345,35 @@ class Posting(Base):
         slot = self.next_slot("public", hours=0)
         self.assertIn(CH, self.targets(slot), self.out)
 
+    def test_bot_only_channel_is_a_target(self):
+        """LOCAL CHANGE 2026-12-02: no human requirement — a channel
+        whose history is only other bots is eligible once it is quiet."""
+        self.st["history"][CH2] = []
+        self.talk(CH2, OTHER_BOT, age=2 * HOUR, bot=True)
+        slot = self.next_slot("public")
+        self.assertIn(CH2, self.targets(slot), self.out)
+
+    def test_bot_only_channel_recent_chatter_is_quiet(self):
+        """LOCAL CHANGE 2026-12-02: in a bot-only channel the latest
+        message of any kind is the activity marker."""
+        self.st["history"][CH2] = []
+        self.now += HOUR
+        fresh = -(self.now - time.time()) + 5 * 60
+        self.talk(CH2, OTHER_BOT, age=fresh, bot=True)
+        slot = self.next_slot("public", hours=0)
+        self.assertNotIn(CH2, self.targets(
+            slot or {"proactive": {"targets": []}}), self.out)
+
+    def test_bot_only_channel_bot_spoke_last(self):
+        """LOCAL CHANGE 2026-12-02: in a bot-only channel the bot must
+        not be the latest speaker."""
+        self.st["history"][CH2] = []
+        self.talk(CH2, OTHER_BOT, age=2 * HOUR, bot=True)
+        self.talk(CH2, BOT, age=HOUR, bot=True)
+        slot = self.next_slot("public")
+        self.assertNotIn(CH2, self.targets(
+            slot or {"proactive": {"targets": []}}), self.out)
+
     def test_outside_targets_refused(self):
         for cid in (DM_U2, CH_G2):
             self.outbox(self.post(self.slot, cid))
