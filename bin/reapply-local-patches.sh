@@ -182,6 +182,15 @@
 #    Apply AFTER inflight-pre-draft-check.patch (generated against
 #    that tree).
 #
+#  - proactive-looser-bar-2.patch (2026-12-02, Olaf): twelve heartbeat
+#    slots Nov 25–Dec 1, still zero sends — the Nov 29 loosening did
+#    not move it. Lean a notch further: silence is the fallback, not
+#    the default ("Lean toward writing"), and a small riff on what the
+#    channel's been talking about counts even if it is not a follow-up
+#    or a check-in. The bans stay, one message per heartbeat stays.
+#    Apply AFTER proactive-looser-bar.patch (generated against that
+#    tree).
+#
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
 #   bin/reapply-local-patches.sh --check  # report only, change nothing
@@ -282,7 +291,11 @@ check_patch "inflight-pre-draft-check.patch" \
   "$DIR/worker-prompt.template.md"
 
 check_patch "proactive-looser-bar.patch" \
-  "a small real thing is enough" \
+  "Don't wait for something important" \
+  "$DIR/worker-prompt.template.md"
+
+check_patch "proactive-looser-bar-2.patch" \
+  "Lean toward writing" \
   "$DIR/worker-prompt.template.md"
 
 if [ "$CHECK_ONLY" = "1" ]; then
