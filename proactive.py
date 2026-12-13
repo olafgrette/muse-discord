@@ -76,7 +76,7 @@ NONCE_FIELD = "owner_dm_nonce"      # the wake hook's one capability field
 OPT_VALUES = ("opt-out", "opt-in")
 SLOT_SECS = 15 * 60                 # a slot is spent or gone after this
 MAX_PER_SLOT = 1                    # unprompted messages per heartbeat
-ACTIVE_SECS = 30 * 60               # never into a conversation this fresh
+ACTIVE_SECS = 10 * 60               # never into a conversation this fresh
 TICK_SECS = 30
 # Heartbeat gaps (seconds) by proactive.frequency, drawn uniformly.
 INTERVALS = {"rarely": (12 * 3600, 24 * 3600),

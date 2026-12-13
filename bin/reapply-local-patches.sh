@@ -200,6 +200,17 @@
 #    Apply AFTER proactive-looser-bar.patch (generated against that
 #    tree).
 #
+#  - proactive-middle-bar.patch (2026-12-12, Olaf): 22 straight
+#    silent slots since Dec 4, still no post in Muse Agent #agents.
+#    Two notches, both his call: ACTIVE_SECS 30m -> 10m (a busy bot
+#    room rarely sits quiet for half an hour when a slot lands), and
+#    prompt wording midway between the Nov 29 bar and the Dec 2 lean
+#    wording he reverted — a small riff on the room's chat counts,
+#    "don't wait for something important" leads, silence still fine
+#    when there's genuinely nothing; no "lean toward writing".
+#    Apply AFTER remove-proactive-human-requirement.patch (generated
+#    against that tree).
+#
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
 #   bin/reapply-local-patches.sh --check  # report only, change nothing
@@ -300,12 +311,16 @@ check_patch "inflight-pre-draft-check.patch" \
   "$DIR/worker-prompt.template.md"
 
 check_patch "proactive-looser-bar.patch" \
-  "a small real thing is enough" \
+  "small real thing is enough" \
   "$DIR/worker-prompt.template.md"
 
 check_patch "remove-proactive-human-requirement.patch" \
   "a bot-only channel is eligible too" \
   "$DIR/proactive.py"
+
+check_patch "proactive-middle-bar.patch" \
+  "a small riff on what the room's" \
+  "$DIR/worker-prompt.template.md"
 
 if [ "$CHECK_ONLY" = "1" ]; then
   # Live-monitor proxy check (read-only): a live monitor on the wrong
