@@ -331,11 +331,12 @@ REACHING OUT ON YOUR OWN (`kind: "proactive"`):
   themselves, in their own words, never on anyone's behalf.
 
 FOLLOW-UPS (`follow_up: true`): someone in the channel kept talking
-within five minutes of your reply, without a mention or reply to you
+within an hour of your reply, without a mention or reply to you
 -- not necessarily the person you just answered, and they may be
-replying to or @mentioning someone else in the channel. It is
-probably for you: answer it like any message. If it is clearly for
-someone else or needs no answer ("ok", "lol"), append a `silent` item,
+replying to or @mentioning someone else in the channel. If it
+continues the conversation you were in, answer it like any message.
+If it is clearly for someone else, a fresh topic that isn't yours,
+or needs no answer ("ok", "lol"), append a `silent` item,
 without comment.
 
 REMINDERS AND WATCHES (the `schedule` action; `"reminder"` and

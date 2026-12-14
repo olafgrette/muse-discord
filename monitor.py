@@ -310,7 +310,11 @@ if _OLD_BEHAVIOR.get("max_bot_turns") is not None:
           "the worker ends bot conversations by judgment.", flush=True)
 # The conversational follow-up window (who.replies: conversational).
 # LOCAL CHANGE 2026-11-24 (Olaf): 120 -> 300s, per-channel (see below).
-FOLLOW_UP_WINDOW_SECS = 300
+# LOCAL CHANGE 2026-12-13 (Olaf): 300 -> 3600s. Josh answered a
+# proactive post 306s after it landed and missed the window by 6s;
+# people reply on human timescales, not bot ones. The worker still
+# judges whether a follow-up needs an answer.
+FOLLOW_UP_WINDOW_SECS = 3600
 # Test-only (the e2e harness's driver bots stand in for people): these
 # author ids count as human everywhere the monitor checks author.bot
 # (see is_bot_author). Absent or empty = no effect.
@@ -1819,7 +1823,8 @@ def dms_enabled():
 # next messages there within FOLLOW_UP_WINDOW_SECS count as addressed,
 # without an @mention or a Discord reply.
 # LOCAL CHANGE 2026-11-24 (Olaf, "both"): per-CHANNEL, not per-person,
-# and 300s, not 120s. In a multi-person riff the conversation bounces
+# and 300s, not 120s (3600s since 2026-12-13, see the constant). In a
+# multi-person riff the conversation bounces
 # between people, so a window that only the last person answered gets,
 # and that dies the moment anyone @mentions or replies to anyone else,
 # misses most of it. So: the window opens for the whole channel, and
@@ -1834,7 +1839,7 @@ def dms_enabled():
 # not a dropped mention).
 # state["follow_up"]: {"<channel>": time the window opened}. (Before
 # this change the key was "<channel>:<user>"; old per-user keys in a
-# persisted state file are simply ignored -- a window lasts 5 minutes,
+# persisted state file are simply ignored -- a window lasts an hour,
 # so none survives a restart in practice.)
 # ---------------------------------------------------------------------------
 def open_follow_up(state, channel_id, user_id):

@@ -1,0 +1,83 @@
+diff --git a/monitor.py b/monitor.py
+index 89f5aa1..afd222a 100755
+--- a/monitor.py
++++ b/monitor.py
+@@ -310,7 +310,11 @@ if _OLD_BEHAVIOR.get("max_bot_turns") is not None:
+           "the worker ends bot conversations by judgment.", flush=True)
+ # The conversational follow-up window (who.replies: conversational).
+ # LOCAL CHANGE 2026-11-24 (Olaf): 120 -> 300s, per-channel (see below).
+-FOLLOW_UP_WINDOW_SECS = 300
++# LOCAL CHANGE 2026-12-13 (Olaf): 300 -> 3600s. Josh answered a
++# proactive post 306s after it landed and missed the window by 6s;
++# people reply on human timescales, not bot ones. The worker still
++# judges whether a follow-up needs an answer.
++FOLLOW_UP_WINDOW_SECS = 3600
+ # Test-only (the e2e harness's driver bots stand in for people): these
+ # author ids count as human everywhere the monitor checks author.bot
+ # (see is_bot_author). Absent or empty = no effect.
+@@ -1819,7 +1823,8 @@ def dms_enabled():
+ # next messages there within FOLLOW_UP_WINDOW_SECS count as addressed,
+ # without an @mention or a Discord reply.
+ # LOCAL CHANGE 2026-11-24 (Olaf, "both"): per-CHANNEL, not per-person,
+-# and 300s, not 120s. In a multi-person riff the conversation bounces
++# and 300s, not 120s (3600s since 2026-12-13, see the constant). In a
++# multi-person riff the conversation bounces
+ # between people, so a window that only the last person answered gets,
+ # and that dies the moment anyone @mentions or replies to anyone else,
+ # misses most of it. So: the window opens for the whole channel, and
+@@ -1834,7 +1839,7 @@ def dms_enabled():
+ # not a dropped mention).
+ # state["follow_up"]: {"<channel>": time the window opened}. (Before
+ # this change the key was "<channel>:<user>"; old per-user keys in a
+-# persisted state file are simply ignored -- a window lasts 5 minutes,
++# persisted state file are simply ignored -- a window lasts an hour,
+ # so none survives a restart in practice.)
+ # ---------------------------------------------------------------------------
+ def open_follow_up(state, channel_id, user_id):
+diff --git a/tests/settings/test_settings.py b/tests/settings/test_settings.py
+index d1ff5aa..d20278e 100644
+--- a/tests/settings/test_settings.py
++++ b/tests/settings/test_settings.py
+@@ -1039,17 +1039,18 @@ class FollowUps(MonitorBase):
+ 
+     def test_expiry_restart_and_no_self_extension(self):
+         # LOCAL CHANGE 2026-11-24: the window is keyed by channel, not
+-        # by "<channel>:<user>", and lasts 300s.
++        # by "<channel>:<user>", and lasts 300s (3600s since
++        # 2026-12-13).
+         key = CH
+         self.answered()
+-        self.st["follow_up"][key] = time.time() - 301
++        self.st["follow_up"][key] = time.time() - 3601
+         self.assertIsNone(self.kind(gmsg(U1, "late")))
+         self.answered()
+         self.st["follow_up"][key] = time.time() - 100
+         opened = self.st["follow_up"][key]
+         self.assertEqual(self.kind(gmsg(U1, "one")), "follow_up")
+         self.assertEqual(self.st["follow_up"][key], opened)  # not extended
+-        self.st["follow_up"][key] = time.time() - 299
++        self.st["follow_up"][key] = time.time() - 3599
+         self.answered()  # the bot replies again: window restarts
+         self.assertGreater(self.st["follow_up"][key], time.time() - 5)
+         self.assertEqual(self.kind(gmsg(U1, "two")), "follow_up")
+diff --git a/worker-prompt.template.md b/worker-prompt.template.md
+index 722e722..ff52ca1 100644
+--- a/worker-prompt.template.md
++++ b/worker-prompt.template.md
+@@ -331,11 +331,12 @@ REACHING OUT ON YOUR OWN (`kind: "proactive"`):
+   themselves, in their own words, never on anyone's behalf.
+ 
+ FOLLOW-UPS (`follow_up: true`): someone in the channel kept talking
+-within five minutes of your reply, without a mention or reply to you
++within an hour of your reply, without a mention or reply to you
+ -- not necessarily the person you just answered, and they may be
+-replying to or @mentioning someone else in the channel. It is
+-probably for you: answer it like any message. If it is clearly for
+-someone else or needs no answer ("ok", "lol"), append a `silent` item,
++replying to or @mentioning someone else in the channel. If it
++continues the conversation you were in, answer it like any message.
++If it is clearly for someone else, a fresh topic that isn't yours,
++or needs no answer ("ok", "lol"), append a `silent` item,
+ without comment.
+ 
+ REMINDERS AND WATCHES (the `schedule` action; `"reminder"` and

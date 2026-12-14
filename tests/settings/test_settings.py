@@ -1039,17 +1039,18 @@ class FollowUps(MonitorBase):
 
     def test_expiry_restart_and_no_self_extension(self):
         # LOCAL CHANGE 2026-11-24: the window is keyed by channel, not
-        # by "<channel>:<user>", and lasts 300s.
+        # by "<channel>:<user>", and lasts 300s (3600s since
+        # 2026-12-13).
         key = CH
         self.answered()
-        self.st["follow_up"][key] = time.time() - 301
+        self.st["follow_up"][key] = time.time() - 3601
         self.assertIsNone(self.kind(gmsg(U1, "late")))
         self.answered()
         self.st["follow_up"][key] = time.time() - 100
         opened = self.st["follow_up"][key]
         self.assertEqual(self.kind(gmsg(U1, "one")), "follow_up")
         self.assertEqual(self.st["follow_up"][key], opened)  # not extended
-        self.st["follow_up"][key] = time.time() - 299
+        self.st["follow_up"][key] = time.time() - 3599
         self.answered()  # the bot replies again: window restarts
         self.assertGreater(self.st["follow_up"][key], time.time() - 5)
         self.assertEqual(self.kind(gmsg(U1, "two")), "follow_up")

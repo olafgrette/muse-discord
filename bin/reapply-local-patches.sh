@@ -211,6 +211,15 @@
 #    Apply AFTER remove-proactive-human-requirement.patch (generated
 #    against that tree).
 #
+#  - follow-up-window-hour.patch (2026-12-13, Olaf): the first
+#    proactive post under the middle bar (Homies #ai-shit, Lorwyn
+#    sealed) got Josh's answer 306s later — 6s past the 300s
+#    follow-up window, so Hex never replied. Window 300s -> 3600s;
+#    template wording softened to match ("within an hour", judge
+#    whether it continues your conversation); expiry test updated.
+#    Apply AFTER proactive-middle-bar.patch (generated against that
+#    tree).
+#
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
 #   bin/reapply-local-patches.sh --check  # report only, change nothing
@@ -321,6 +330,10 @@ check_patch "remove-proactive-human-requirement.patch" \
 check_patch "proactive-middle-bar.patch" \
   "a small riff on what the room's" \
   "$DIR/worker-prompt.template.md"
+
+check_patch "follow-up-window-hour.patch" \
+  "FOLLOW_UP_WINDOW_SECS = 3600" \
+  "$DIR/monitor.py"
 
 if [ "$CHECK_ONLY" = "1" ]; then
   # Live-monitor proxy check (read-only): a live monitor on the wrong
