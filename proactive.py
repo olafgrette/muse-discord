@@ -77,6 +77,13 @@ OPT_VALUES = ("opt-out", "opt-in")
 SLOT_SECS = 15 * 60                 # a slot is spent or gone after this
 MAX_PER_SLOT = 1                    # unprompted messages per heartbeat
 ACTIVE_SECS = 10 * 60               # never into a conversation this fresh
+# LOCAL CHANGE 2026-12-14 (Olaf): Muse Agent #agents has no quiet
+# bar -- it is a bot room that is rarely quiet, and joining a live
+# thread is the point. A bot answer there also counts as answered
+# (else the first proactive post would block repeats until a human
+# happened by). Other channels keep ACTIVE_SECS and the human-answer
+# rule. Monitor-side loop guard: 10 automated replies/hr there.
+AGENTS_CHANNEL_ID = "1558954343074631850"
 TICK_SECS = 30
 # Heartbeat gaps (seconds) by proactive.frequency, drawn uniformly.
 INTERVALS = {"rarely": (12 * 3600, 24 * 3600),
@@ -496,11 +503,18 @@ class Proactive:
         hist = self.history(state, cid)
         humans = [snowflake_ts(h.get("id")) for h in hist if self.human(h)]
         own = [snowflake_ts(h.get("id")) for h in hist if self.is_bot_msg(h)]
+        agents = str(cid) == AGENTS_CHANNEL_ID
         if humans:
             last_h = max(humans)
             if own and max(own) > last_h:
-                return "the bot spoke last there"
-            if now - last_h < ACTIVE_SECS:
+                # In #agents a bot speaking after Hex clears this
+                # too (LOCAL CHANGE 2026-12-14); elsewhere only a
+                # person speaking after Hex does.
+                latest = max([snowflake_ts(h.get("id")) for h in hist]
+                             or [0])
+                if not agents or max(own) >= latest:
+                    return "the bot spoke last there"
+            if not agents and now - last_h < ACTIVE_SECS:
                 return "a conversation is going on"
         else:
             # No human has posted here: the latest message of any kind
@@ -511,15 +525,21 @@ class Proactive:
                          or [0])
             if own and latest and max(own) >= latest:
                 return "the bot spoke last there"
-            if latest and now - latest < ACTIVE_SECS:
+            if not agents and latest and now - latest < ACTIVE_SECS:
                 return "a conversation is going on"
             last_h = 0
         mine = self.sent_to("channel_id", cid, 0)
         if mine:
             # Answered: a person wrote there since (other bots, feeds and
             # webhooks are not people), or someone reacted to it.
+            # LOCAL CHANGE 2026-12-14: in #agents another bot writing
+            # since counts too -- bots are the people there.
             e = max(mine, key=lambda x: x["at"])
-            if last_h <= e["at"] and not self.reacted(e):
+            bot_answered = agents and any(
+                not self.is_bot_msg(h) and not h.get("webhook")
+                and snowflake_ts(h.get("id")) > e["at"] for h in hist)
+            if last_h <= e["at"] and not bot_answered \
+                    and not self.reacted(e):
                 return "no answer to the last unprompted message yet"
         return None
 

@@ -220,6 +220,15 @@
 #    Apply AFTER proactive-middle-bar.patch (generated against that
 #    tree).
 #
+#  - agents-bot-followups.patch (2026-12-14, Olaf): Muse Agent
+#    #agents is a bot room, so treat it like one. No proactive quiet
+#    bar there, a bot answer counts as answered, bot replies open /
+#    reopen the follow-up window, and automated replies there are
+#    capped at 10 per rolling hour (manual standalone posts bypass
+#    the cap but count toward it; humans there are uncapped).
+#    Everywhere else is unchanged. Apply AFTER
+#    follow-up-window-hour.patch (generated against that tree).
+#
 # Usage:
 #   bin/reapply-local-patches.sh          # apply any missing patch, report
 #   bin/reapply-local-patches.sh --check  # report only, change nothing
@@ -333,6 +342,10 @@ check_patch "proactive-middle-bar.patch" \
 
 check_patch "follow-up-window-hour.patch" \
   "FOLLOW_UP_WINDOW_SECS = 3600" \
+  "$DIR/monitor.py"
+
+check_patch "agents-bot-followups.patch" \
+  "AGENTS_REPLIES_PER_HOUR = 10" \
   "$DIR/monitor.py"
 
 if [ "$CHECK_ONLY" = "1" ]; then

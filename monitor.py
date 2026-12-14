@@ -315,6 +315,15 @@ if _OLD_BEHAVIOR.get("max_bot_turns") is not None:
 # people reply on human timescales, not bot ones. The worker still
 # judges whether a follow-up needs an answer.
 FOLLOW_UP_WINDOW_SECS = 3600
+# LOCAL CHANGE 2026-12-14 (Olaf): Muse Agent #agents is a bot room --
+# other Muses' replies there count as follow-ups and reopen the
+# window (Leroy answered Hex's Two Colors post in a minute and got
+# silence, because bot authors never triggered). Loop guard: at most
+# AGENTS_REPLIES_PER_HOUR automated replies an hour in that channel
+# (state["agents_reply_times"], rolling). Manual standalone posts at
+# the owner's request bypass the cap but still count toward it.
+AGENTS_CHANNEL_ID = "1558954343074631850"
+AGENTS_REPLIES_PER_HOUR = 10
 # Test-only (the e2e harness's driver bots stand in for people): these
 # author ids count as human everywhere the monitor checks author.bot
 # (see is_bot_author). Absent or empty = no effect.
@@ -1842,6 +1851,20 @@ def dms_enabled():
 # persisted state file are simply ignored -- a window lasts an hour,
 # so none survives a restart in practice.)
 # ---------------------------------------------------------------------------
+def agents_reply_times(state, now=None):
+    """This bot's send times in #agents within the last hour, pruned
+    in place (LOCAL CHANGE 2026-12-14, see AGENTS_CHANNEL_ID)."""
+    now = time.time() if now is None else now
+    times = [t for t in (state.get("agents_reply_times") or [])
+             if isinstance(t, (int, float)) and now - t < 3600]
+    state["agents_reply_times"] = times
+    return times
+
+
+def agents_cap_reached(state):
+    return len(agents_reply_times(state)) >= AGENTS_REPLIES_PER_HOUR
+
+
 def open_follow_up(state, channel_id, user_id):
     fu = state.setdefault("follow_up", {})
     now = time.time()
@@ -1867,12 +1890,13 @@ def addresses_someone_else(msg):
 
 
 def follow_up_open(state, msg):
-    """True when msg falls in its channel's open follow-up window."""
+    """True when msg falls in its channel's open follow-up window.
+    Bot authors count only in #agents (LOCAL CHANGE 2026-12-14)."""
     fu = (state or {}).get("follow_up") or {}
     author = _who(msg)
-    if is_bot_author(author):
-        return False
     channel_id = str(msg.get("channel_id"))
+    if is_bot_author(author) and channel_id != AGENTS_CHANNEL_ID:
+        return False
     opened = fu.get(channel_id)
     if opened is None:
         return False
@@ -4604,6 +4628,14 @@ def trigger_verdict(msg, guild_id=None, state=None):
                       if direct else None)
     if is_bot_author(author) and here["who.bots"] == "ignore":
         return None, "who.bots: ignore" if direct else None
+    if is_bot_author(author) \
+            and str(msg.get("channel_id")) == AGENTS_CHANNEL_ID \
+            and state is not None and agents_cap_reached(state):
+        # LOCAL CHANGE 2026-12-14: the #agents hourly reply cap is
+        # spent; bot triggers wait it out (no refusal ledgered, so a
+        # later sweep may still pick a direct mention up). Humans in
+        # #agents are not capped.
+        return None, None
     if not direct and not (state is not None
                            and replies == "conversational"
                            and follow_up_open(state, msg)):
@@ -7596,6 +7628,23 @@ def process_outbox(state):
                   f"reply_to: {item.get('channel_id')!r} "
                   f"{reply_to!r}", flush=True)
             continue
+        # LOCAL CHANGE 2026-12-14: #agents automated-reply cap
+        # (AGENTS_REPLIES_PER_HOUR, rolling hour). The trigger-side
+        # check stops most wakes; this is the send-side backstop for
+        # items already queued when the cap filled. A manual
+        # standalone post (the owner asked for it) bypasses.
+        if parts and str(item.get("channel_id")) == AGENTS_CHANNEL_ID \
+                and not (item.get("standalone") and not qid
+                         and fire is None) \
+                and agents_cap_reached(state):
+            print(f"Dropping #agents reply: hourly cap "
+                  f"({AGENTS_REPLIES_PER_HOUR}/hr) reached",
+                  flush=True)
+            _settle(state, item, "skipped",
+                    "agents hourly reply cap", replied=True)
+            typing_clear(typing_keys)
+            settled.append(item)
+            continue
         retry = item.get("_retry") or {}
         if retry.get("next", 0) > time.time():
             remaining.append(item)  # waiting out the gap after a failure
@@ -7643,6 +7692,10 @@ def process_outbox(state):
                                 None if item.get("standalone") else reply_to,
                                 attachments, mentions=mentions,
                                 nonce_key=fire and f"fire:{fire['id']}")
+                if str(item["channel_id"]) == AGENTS_CHANNEL_ID:
+                    # LOCAL CHANGE 2026-12-14: count toward the
+                    # #agents hourly cap (manual posts included).
+                    agents_reply_times(state).append(time.time())
                 print(f"Sent reply to {item.get('author')} in {item.get('channel_name')} "
                       f"({len(parts)} part(s)): {parts[0][:60]}", flush=True)
             for emoji in reactions:
@@ -7678,11 +7731,16 @@ def process_outbox(state):
                     save_facts(state, item, memory_of)
                     scratchpad_apply(state, item, scratchpad_ops)
             meta = state.get("item_meta", {}).get(qid) if qid else None
-            if parts and meta and not meta.get("bot") \
-                    and not meta.get("dm") \
-                    and meta.get("channel_id") == item["channel_id"]:
+            if parts and meta and not meta.get("dm") \
+                    and meta.get("channel_id") == item["channel_id"] \
+                    and (not meta.get("bot")
+                         or str(item["channel_id"])
+                         == AGENTS_CHANNEL_ID):
                 # A reply to a human actually went out: (re)open their
-                # conversational follow-up window here.
+                # conversational follow-up window here. LOCAL CHANGE
+                # 2026-12-14: in #agents a reply to another bot
+                # reopens it too, so a bot conversation can continue
+                # without @mentions (hourly cap above bounds it).
                 open_follow_up(state, item["channel_id"],
                                meta.get("author_id"))
             elif parts and item.get("standalone") and not qid:

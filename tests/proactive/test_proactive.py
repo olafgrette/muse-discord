@@ -364,6 +364,27 @@ class Posting(Base):
         self.assertNotIn(CH2, self.targets(
             slot or {"proactive": {"targets": []}}), self.out)
 
+    def test_agents_channel_no_quiet_bar_bot_answer_counts(self):
+        """LOCAL CHANGE 2026-12-14: #agents has no quiet bar, and a
+        bot answering there makes the channel eligible again."""
+        self.m.PRO.channel_problem.__globals__["AGENTS_CHANNEL_ID"] \
+            = CH2
+        self.st["history"][CH2] = []
+        self.now += HOUR
+        fresh = -(self.now - time.time()) + 60
+        self.talk(CH2, OTHER_BOT, age=fresh, bot=True)
+        slot = self.next_slot("public", hours=0)
+        self.assertIn(CH2, self.targets(slot), self.out)
+        self.outbox(self.post(slot, CH2, "joining the thread"))
+        self.assertEqual(len(self.sends(CH2)), 1, self.out)
+        self.talk(CH2, BOT, age=0, bot=True)
+        later = -(self.now - time.time()) - 60
+        self.talk(CH2, OTHER_BOT, age=later, bot=True)
+        # Two days on, so the per-channel-per-day cap has expired;
+        # only the answered check could still block it.
+        slot = self.next_slot("public", hours=48)
+        self.assertIn(CH2, self.targets(slot), self.out)
+
     def test_bot_only_channel_bot_spoke_last(self):
         """LOCAL CHANGE 2026-12-02: in a bot-only channel the bot must
         not be the latest speaker."""

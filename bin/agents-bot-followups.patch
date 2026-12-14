@@ -1,0 +1,286 @@
+diff --git a/monitor.py b/monitor.py
+index afd222a..a33feb5 100755
+--- a/monitor.py
++++ b/monitor.py
+@@ -315,6 +315,15 @@ if _OLD_BEHAVIOR.get("max_bot_turns") is not None:
+ # people reply on human timescales, not bot ones. The worker still
+ # judges whether a follow-up needs an answer.
+ FOLLOW_UP_WINDOW_SECS = 3600
++# LOCAL CHANGE 2026-12-14 (Olaf): Muse Agent #agents is a bot room --
++# other Muses' replies there count as follow-ups and reopen the
++# window (Leroy answered Hex's Two Colors post in a minute and got
++# silence, because bot authors never triggered). Loop guard: at most
++# AGENTS_REPLIES_PER_HOUR automated replies an hour in that channel
++# (state["agents_reply_times"], rolling). Manual standalone posts at
++# the owner's request bypass the cap but still count toward it.
++AGENTS_CHANNEL_ID = "1558954343074631850"
++AGENTS_REPLIES_PER_HOUR = 10
+ # Test-only (the e2e harness's driver bots stand in for people): these
+ # author ids count as human everywhere the monitor checks author.bot
+ # (see is_bot_author). Absent or empty = no effect.
+@@ -1842,6 +1851,20 @@ def dms_enabled():
+ # persisted state file are simply ignored -- a window lasts an hour,
+ # so none survives a restart in practice.)
+ # ---------------------------------------------------------------------------
++def agents_reply_times(state, now=None):
++    """This bot's send times in #agents within the last hour, pruned
++    in place (LOCAL CHANGE 2026-12-14, see AGENTS_CHANNEL_ID)."""
++    now = time.time() if now is None else now
++    times = [t for t in (state.get("agents_reply_times") or [])
++             if isinstance(t, (int, float)) and now - t < 3600]
++    state["agents_reply_times"] = times
++    return times
++
++
++def agents_cap_reached(state):
++    return len(agents_reply_times(state)) >= AGENTS_REPLIES_PER_HOUR
++
++
+ def open_follow_up(state, channel_id, user_id):
+     fu = state.setdefault("follow_up", {})
+     now = time.time()
+@@ -1867,12 +1890,13 @@ def addresses_someone_else(msg):
+ 
+ 
+ def follow_up_open(state, msg):
+-    """True when msg falls in its channel's open follow-up window."""
++    """True when msg falls in its channel's open follow-up window.
++    Bot authors count only in #agents (LOCAL CHANGE 2026-12-14)."""
+     fu = (state or {}).get("follow_up") or {}
+     author = _who(msg)
+-    if is_bot_author(author):
+-        return False
+     channel_id = str(msg.get("channel_id"))
++    if is_bot_author(author) and channel_id != AGENTS_CHANNEL_ID:
++        return False
+     opened = fu.get(channel_id)
+     if opened is None:
+         return False
+@@ -4604,6 +4628,14 @@ def trigger_verdict(msg, guild_id=None, state=None):
+                       if direct else None)
+     if is_bot_author(author) and here["who.bots"] == "ignore":
+         return None, "who.bots: ignore" if direct else None
++    if is_bot_author(author) \
++            and str(msg.get("channel_id")) == AGENTS_CHANNEL_ID \
++            and state is not None and agents_cap_reached(state):
++        # LOCAL CHANGE 2026-12-14: the #agents hourly reply cap is
++        # spent; bot triggers wait it out (no refusal ledgered, so a
++        # later sweep may still pick a direct mention up). Humans in
++        # #agents are not capped.
++        return None, None
+     if not direct and not (state is not None
+                            and replies == "conversational"
+                            and follow_up_open(state, msg)):
+@@ -7596,6 +7628,23 @@ def process_outbox(state):
+                   f"reply_to: {item.get('channel_id')!r} "
+                   f"{reply_to!r}", flush=True)
+             continue
++        # LOCAL CHANGE 2026-12-14: #agents automated-reply cap
++        # (AGENTS_REPLIES_PER_HOUR, rolling hour). The trigger-side
++        # check stops most wakes; this is the send-side backstop for
++        # items already queued when the cap filled. A manual
++        # standalone post (the owner asked for it) bypasses.
++        if parts and str(item.get("channel_id")) == AGENTS_CHANNEL_ID \
++                and not (item.get("standalone") and not qid
++                         and fire is None) \
++                and agents_cap_reached(state):
++            print(f"Dropping #agents reply: hourly cap "
++                  f"({AGENTS_REPLIES_PER_HOUR}/hr) reached",
++                  flush=True)
++            _settle(state, item, "skipped",
++                    "agents hourly reply cap", replied=True)
++            typing_clear(typing_keys)
++            settled.append(item)
++            continue
+         retry = item.get("_retry") or {}
+         if retry.get("next", 0) > time.time():
+             remaining.append(item)  # waiting out the gap after a failure
+@@ -7643,6 +7692,10 @@ def process_outbox(state):
+                                 None if item.get("standalone") else reply_to,
+                                 attachments, mentions=mentions,
+                                 nonce_key=fire and f"fire:{fire['id']}")
++                if str(item["channel_id"]) == AGENTS_CHANNEL_ID:
++                    # LOCAL CHANGE 2026-12-14: count toward the
++                    # #agents hourly cap (manual posts included).
++                    agents_reply_times(state).append(time.time())
+                 print(f"Sent reply to {item.get('author')} in {item.get('channel_name')} "
+                       f"({len(parts)} part(s)): {parts[0][:60]}", flush=True)
+             for emoji in reactions:
+@@ -7678,11 +7731,16 @@ def process_outbox(state):
+                     save_facts(state, item, memory_of)
+                     scratchpad_apply(state, item, scratchpad_ops)
+             meta = state.get("item_meta", {}).get(qid) if qid else None
+-            if parts and meta and not meta.get("bot") \
+-                    and not meta.get("dm") \
+-                    and meta.get("channel_id") == item["channel_id"]:
++            if parts and meta and not meta.get("dm") \
++                    and meta.get("channel_id") == item["channel_id"] \
++                    and (not meta.get("bot")
++                         or str(item["channel_id"])
++                         == AGENTS_CHANNEL_ID):
+                 # A reply to a human actually went out: (re)open their
+-                # conversational follow-up window here.
++                # conversational follow-up window here. LOCAL CHANGE
++                # 2026-12-14: in #agents a reply to another bot
++                # reopens it too, so a bot conversation can continue
++                # without @mentions (hourly cap above bounds it).
+                 open_follow_up(state, item["channel_id"],
+                                meta.get("author_id"))
+             elif parts and item.get("standalone") and not qid:
+diff --git a/proactive.py b/proactive.py
+index 1995ff3..70e4984 100644
+--- a/proactive.py
++++ b/proactive.py
+@@ -77,6 +77,13 @@ OPT_VALUES = ("opt-out", "opt-in")
+ SLOT_SECS = 15 * 60                 # a slot is spent or gone after this
+ MAX_PER_SLOT = 1                    # unprompted messages per heartbeat
+ ACTIVE_SECS = 10 * 60               # never into a conversation this fresh
++# LOCAL CHANGE 2026-12-14 (Olaf): Muse Agent #agents has no quiet
++# bar -- it is a bot room that is rarely quiet, and joining a live
++# thread is the point. A bot answer there also counts as answered
++# (else the first proactive post would block repeats until a human
++# happened by). Other channels keep ACTIVE_SECS and the human-answer
++# rule. Monitor-side loop guard: 10 automated replies/hr there.
++AGENTS_CHANNEL_ID = "1558954343074631850"
+ TICK_SECS = 30
+ # Heartbeat gaps (seconds) by proactive.frequency, drawn uniformly.
+ INTERVALS = {"rarely": (12 * 3600, 24 * 3600),
+@@ -496,11 +503,18 @@ class Proactive:
+         hist = self.history(state, cid)
+         humans = [snowflake_ts(h.get("id")) for h in hist if self.human(h)]
+         own = [snowflake_ts(h.get("id")) for h in hist if self.is_bot_msg(h)]
++        agents = str(cid) == AGENTS_CHANNEL_ID
+         if humans:
+             last_h = max(humans)
+             if own and max(own) > last_h:
+-                return "the bot spoke last there"
+-            if now - last_h < ACTIVE_SECS:
++                # In #agents a bot speaking after Hex clears this
++                # too (LOCAL CHANGE 2026-12-14); elsewhere only a
++                # person speaking after Hex does.
++                latest = max([snowflake_ts(h.get("id")) for h in hist]
++                             or [0])
++                if not agents or max(own) >= latest:
++                    return "the bot spoke last there"
++            if not agents and now - last_h < ACTIVE_SECS:
+                 return "a conversation is going on"
+         else:
+             # No human has posted here: the latest message of any kind
+@@ -511,15 +525,21 @@ class Proactive:
+                          or [0])
+             if own and latest and max(own) >= latest:
+                 return "the bot spoke last there"
+-            if latest and now - latest < ACTIVE_SECS:
++            if not agents and latest and now - latest < ACTIVE_SECS:
+                 return "a conversation is going on"
+             last_h = 0
+         mine = self.sent_to("channel_id", cid, 0)
+         if mine:
+             # Answered: a person wrote there since (other bots, feeds and
+             # webhooks are not people), or someone reacted to it.
++            # LOCAL CHANGE 2026-12-14: in #agents another bot writing
++            # since counts too -- bots are the people there.
+             e = max(mine, key=lambda x: x["at"])
+-            if last_h <= e["at"] and not self.reacted(e):
++            bot_answered = agents and any(
++                not self.is_bot_msg(h) and not h.get("webhook")
++                and snowflake_ts(h.get("id")) > e["at"] for h in hist)
++            if last_h <= e["at"] and not bot_answered \
++                    and not self.reacted(e):
+                 return "no answer to the last unprompted message yet"
+         return None
+ 
+diff --git a/tests/proactive/test_proactive.py b/tests/proactive/test_proactive.py
+index 427426c..69b0085 100644
+--- a/tests/proactive/test_proactive.py
++++ b/tests/proactive/test_proactive.py
+@@ -364,6 +364,27 @@ class Posting(Base):
+         self.assertNotIn(CH2, self.targets(
+             slot or {"proactive": {"targets": []}}), self.out)
+ 
++    def test_agents_channel_no_quiet_bar_bot_answer_counts(self):
++        """LOCAL CHANGE 2026-12-14: #agents has no quiet bar, and a
++        bot answering there makes the channel eligible again."""
++        self.m.PRO.channel_problem.__globals__["AGENTS_CHANNEL_ID"] \
++            = CH2
++        self.st["history"][CH2] = []
++        self.now += HOUR
++        fresh = -(self.now - time.time()) + 60
++        self.talk(CH2, OTHER_BOT, age=fresh, bot=True)
++        slot = self.next_slot("public", hours=0)
++        self.assertIn(CH2, self.targets(slot), self.out)
++        self.outbox(self.post(slot, CH2, "joining the thread"))
++        self.assertEqual(len(self.sends(CH2)), 1, self.out)
++        self.talk(CH2, BOT, age=0, bot=True)
++        later = -(self.now - time.time()) - 60
++        self.talk(CH2, OTHER_BOT, age=later, bot=True)
++        # Two days on, so the per-channel-per-day cap has expired;
++        # only the answered check could still block it.
++        slot = self.next_slot("public", hours=48)
++        self.assertIn(CH2, self.targets(slot), self.out)
++
+     def test_bot_only_channel_bot_spoke_last(self):
+         """LOCAL CHANGE 2026-12-02: in a bot-only channel the bot must
+         not be the latest speaker."""
+diff --git a/tests/settings/test_settings.py b/tests/settings/test_settings.py
+index d20278e..3593392 100644
+--- a/tests/settings/test_settings.py
++++ b/tests/settings/test_settings.py
+@@ -1055,6 +1055,33 @@ class FollowUps(MonitorBase):
+         self.assertGreater(self.st["follow_up"][key], time.time() - 5)
+         self.assertEqual(self.kind(gmsg(U1, "two")), "follow_up")
+ 
++    def test_bot_follow_up_only_in_agents_channel_with_cap(self):
++        # LOCAL CHANGE 2026-12-14: in #agents another bot's reply
++        # counts as a follow-up and a reply to a bot reopens the
++        # window; the hourly cap stops bot triggers, not humans.
++        self.m.AGENTS_CHANNEL_ID = CH
++        self.answered()
++        self.assertEqual(self.kind(gmsg(OTHER_BOT, "nice scales",
++                                        bot=True)), "follow_up")
++        # A reply to a bot there reopens the window.
++        self.st["follow_up"][CH] = time.time() - 3500
++        ok, item = self.enqueue(gmsg(OTHER_BOT, "and another thing",
++                                     mention=True, bot=True))
++        self.reply(item, "go on")
++        self.assertGreater(self.st["follow_up"][CH], time.time() - 5)
++        self.assertEqual(self.kind(gmsg(OTHER_BOT, "well",
++                                        bot=True)), "follow_up")
++        # Cap spent: bot triggers wait, humans still get through.
++        self.st["agents_reply_times"] = [time.time()] * 10
++        self.assertIsNone(self.kind(gmsg(OTHER_BOT, "more", bot=True)))
++        self.assertIsNone(self.kind(gmsg(OTHER_BOT, "@muse",
++                                         mention=True, bot=True)))
++        self.assertEqual(self.kind(gmsg(U1, "human here")), "follow_up")
++        # Elsewhere bots still never follow up.
++        self.setUp()
++        self.answered()
++        self.assertIsNone(self.kind(gmsg(OTHER_BOT, "beep", bot=True)))
++
+     def test_follow_up_bursts_coalesce(self):
+         m = self.m
+         self.answered()
+diff --git a/worker-prompt.template.md b/worker-prompt.template.md
+index ff52ca1..9af1648 100644
+--- a/worker-prompt.template.md
++++ b/worker-prompt.template.md
+@@ -333,11 +333,14 @@ REACHING OUT ON YOUR OWN (`kind: "proactive"`):
+ FOLLOW-UPS (`follow_up: true`): someone in the channel kept talking
+ within an hour of your reply, without a mention or reply to you
+ -- not necessarily the person you just answered, and they may be
+-replying to or @mentioning someone else in the channel. If it
+-continues the conversation you were in, answer it like any message.
+-If it is clearly for someone else, a fresh topic that isn't yours,
+-or needs no answer ("ok", "lol"), append a `silent` item,
+-without comment.
++replying to or @mentioning someone else in the channel. In the
++Muse Agent #agents channel the someone may be another Muse:
++bot replies there count, and a good exchange can run a few turns
++(the monitor caps you at 10 replies an hour there; don't burn
++them on filler). If it continues the conversation you were in,
++answer it like any message. If it is clearly for someone else, a
++fresh topic that isn't yours, or needs no answer ("ok", "lol"),
++append a `silent` item, without comment.
+ 
+ REMINDERS AND WATCHES (the `schedule` action; `"reminder"` and
+ `"watch-met"` items):

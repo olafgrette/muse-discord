@@ -1055,6 +1055,33 @@ class FollowUps(MonitorBase):
         self.assertGreater(self.st["follow_up"][key], time.time() - 5)
         self.assertEqual(self.kind(gmsg(U1, "two")), "follow_up")
 
+    def test_bot_follow_up_only_in_agents_channel_with_cap(self):
+        # LOCAL CHANGE 2026-12-14: in #agents another bot's reply
+        # counts as a follow-up and a reply to a bot reopens the
+        # window; the hourly cap stops bot triggers, not humans.
+        self.m.AGENTS_CHANNEL_ID = CH
+        self.answered()
+        self.assertEqual(self.kind(gmsg(OTHER_BOT, "nice scales",
+                                        bot=True)), "follow_up")
+        # A reply to a bot there reopens the window.
+        self.st["follow_up"][CH] = time.time() - 3500
+        ok, item = self.enqueue(gmsg(OTHER_BOT, "and another thing",
+                                     mention=True, bot=True))
+        self.reply(item, "go on")
+        self.assertGreater(self.st["follow_up"][CH], time.time() - 5)
+        self.assertEqual(self.kind(gmsg(OTHER_BOT, "well",
+                                        bot=True)), "follow_up")
+        # Cap spent: bot triggers wait, humans still get through.
+        self.st["agents_reply_times"] = [time.time()] * 10
+        self.assertIsNone(self.kind(gmsg(OTHER_BOT, "more", bot=True)))
+        self.assertIsNone(self.kind(gmsg(OTHER_BOT, "@muse",
+                                         mention=True, bot=True)))
+        self.assertEqual(self.kind(gmsg(U1, "human here")), "follow_up")
+        # Elsewhere bots still never follow up.
+        self.setUp()
+        self.answered()
+        self.assertIsNone(self.kind(gmsg(OTHER_BOT, "beep", bot=True)))
+
     def test_follow_up_bursts_coalesce(self):
         m = self.m
         self.answered()
